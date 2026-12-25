@@ -1,0 +1,21 @@
+# NUNCA subir libros, PDFs ni resultados traducidos protegidos por derechos de autor
+pdf/*
+!pdf/.gitkeep
+libros/*
+!libros/.gitkeep
+biblioteca/*
+!biblioteca/.gitkeep
+
+# Python & entorno virtual
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Local / OS / secrets
+.DS_Store
+*.log
+*.tmp
+.env
+.env.*
