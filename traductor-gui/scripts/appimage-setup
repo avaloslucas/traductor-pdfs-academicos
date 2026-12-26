@@ -124,7 +124,9 @@ extract_assets() {
       local desktop_rel icon_rel
       desktop_rel="$(grep -E '^[^/]+\.desktop$' "$rel_list" | head -n 1 || true)"
       [[ -z "$desktop_rel" ]] && desktop_rel="$(grep -E '^usr/share/applications/[^/]+\.desktop$' "$rel_list" | head -n 1 || true)"
-      icon_rel="$(grep -iE '^[^/]+\.(svg|png)$' "$rel_list" | head -n 1 || true)"
+      icon_rel="$(grep -iE '^[^/]+\.svg$' "$rel_list" | head -n 1 || true)"
+      [[ -z "$icon_rel" ]] && icon_rel="$(grep -iE '^[^/]+\.png$' "$rel_list" | head -n 1 || true)"
+      [[ -z "$icon_rel" ]] && icon_rel="$(grep -iE '^usr/share/icons/hicolor/(scalable|256x256)/apps/[^/]+\.(svg|png)$' "$rel_list" | head -n 1 || true)"
       local to_extract=()
       [[ -n "$desktop_rel" ]] && to_extract+=("$desktop_rel")
       [[ -n "$icon_rel" ]] && to_extract+=("$icon_rel")
@@ -179,34 +181,71 @@ install_appimage() {
   fi
   chmod +x "$dest_appimage"
 
-  # Extraer .desktop e icono
+  # Extraer .desktop e icono (priorizando el icono declarado en el .desktop y .DirIcon)
   TMP_DIR="$(mktemp -d)"
   extract_assets "$dest_appimage" "$TMP_DIR"
   local root="$TMP_DIR/squashfs-root"
-  local src_desktop src_icon dest_icon=""
-  src_desktop="$(find "$root" -maxdepth 4 -name '*.desktop' -type f | head -n 1 || true)"
-  src_icon="$(find "$root" -maxdepth 4 \( -iname '*.svg' -o -iname '*.png' \) -type f | head -n 1 || true)"
+  local src_desktop src_icon="" dest_icon="" icon_key=""
+  src_desktop="$(find "$root" -maxdepth 1 -name '*.desktop' -type f | head -n 1 || true)"
+  if [[ -z "$src_desktop" ]]; then
+    src_desktop="$(find "$root" -maxdepth 4 -name '*.desktop' -type f | head -n 1 || true)"
+  fi
+  if [[ -n "$src_desktop" && -f "$src_desktop" ]]; then
+    icon_key="$(desktop_get_key "$src_desktop" "Icon" || true)"
+  fi
+
+  # Buscar primero el icono exacto indicado en Icon= (preferir SVG o PNG 256px en raíz / hicolor)
+  if [[ -n "$icon_key" ]]; then
+    for cand in \
+      "$root/${icon_key}.svg" \
+      "$root/${icon_key}.png" \
+      "$root/usr/share/icons/hicolor/scalable/apps/${icon_key}.svg" \
+      "$root/usr/share/icons/hicolor/256x256/apps/${icon_key}.png"; do
+      if [[ -f "$cand" ]]; then
+        src_icon="$cand"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$src_icon" && -f "$root/.DirIcon" ]]; then
+    src_icon="$root/.DirIcon"
+  fi
+  if [[ -z "$src_icon" ]]; then
+    src_icon="$(find "$root" -maxdepth 1 \( -iname '*.svg' -o -iname '*.png' \) -type f | head -n 1 || true)"
+  fi
+  if [[ -z "$src_icon" ]]; then
+    src_icon="$(find "$root" -maxdepth 4 \( -iname '*.svg' -o -iname '*.png' \) -type f | head -n 1 || true)"
+  fi
 
   if [[ -n "$src_icon" && -f "$src_icon" ]]; then
-    local ext="${src_icon##*.}"
+    local real_icon ext
+    real_icon="$(readlink -f "$src_icon" 2>/dev/null || echo "$src_icon")"
+    ext="${real_icon##*.}"
+    [[ "$ext" == "svg" || "$ext" == "png" ]] || ext="png"
     dest_icon="$ICONS_DIR/${slug}.${ext}"
-    cp -f "$src_icon" "$dest_icon"
+    cp -f "$real_icon" "$dest_icon"
   fi
 
   local categories="Office;"
   local comment="Aplicación AppImage"
   local mime_type=""
   local app_ver=""
+  local wm_class=""
   if [[ -n "$src_desktop" && -f "$src_desktop" ]]; then
-    local c cm mt av
+    local c cm mt av wc
     c="$(desktop_get_key "$src_desktop" "Categories" || true)"
     cm="$(desktop_get_key "$src_desktop" "Comment" || true)"
     mt="$(desktop_get_key "$src_desktop" "MimeType" || true)"
     av="$(desktop_get_key "$src_desktop" "X-AppImage-Version" || true)"
+    wc="$(desktop_get_key "$src_desktop" "StartupWMClass" || true)"
     [[ -n "$c" ]] && categories="$c"
     [[ -n "$cm" ]] && comment="$cm"
     [[ -n "$mt" ]] && mime_type="$mt"
     [[ -n "$av" ]] && app_ver="$av"
+    [[ -n "$wc" ]] && wm_class="$wc"
+    if [[ -z "$wm_class" ]]; then
+      wm_class="$(basename "$src_desktop" .desktop)"
+    fi
   fi
 
   {
@@ -220,6 +259,7 @@ install_appimage() {
     [[ -n "$mime_type" ]] && echo "MimeType=$mime_type"
     echo "Terminal=false"
     echo "StartupNotify=true"
+    [[ -n "$wm_class" ]] && echo "StartupWMClass=$wm_class"
     [[ -n "$app_ver" ]] && echo "X-AppImage-Version=$app_ver"
     echo "X-AppImage-Setup-Path=$dest_appimage"
   } > "$desktop_file"

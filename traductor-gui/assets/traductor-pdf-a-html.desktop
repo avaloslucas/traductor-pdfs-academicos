@@ -9,3 +9,4 @@ Categories=Office;
 Terminal=false
 MimeType=application/pdf;
 StartupNotify=true
+StartupWMClass=traductor-pdf-a-html

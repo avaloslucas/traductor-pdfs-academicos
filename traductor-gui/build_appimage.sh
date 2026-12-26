@@ -133,7 +133,8 @@ mkdir -p \
   "$APPDIR/usr/share/${APP_SLUG}/scripts" \
   "$APPDIR/usr/share/${APP_SLUG}/plantilla" \
   "$APPDIR/usr/share/applications" \
-  "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+  "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
+  "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 
 cp "$BIN_PATH" "$APPDIR/usr/bin/${APP_SLUG}"
 chmod +x "$APPDIR/usr/bin/${APP_SLUG}"
@@ -172,7 +173,13 @@ echo "X-AppImage-Version=${VERSION}" >> "$APPDIR/${APP_SLUG}.desktop"
 cp "$APPDIR/${APP_SLUG}.desktop" "$APPDIR/usr/share/applications/${APP_SLUG}.desktop"
 cp "$GUI_DIR/assets/${APP_SLUG}.svg" "$APPDIR/${APP_SLUG}.svg"
 cp "$GUI_DIR/assets/${APP_SLUG}.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/${APP_SLUG}.svg"
-ln -sf "${APP_SLUG}.svg" "$APPDIR/.DirIcon"
+if [[ -f "$GUI_DIR/assets/${APP_SLUG}.png" ]]; then
+  cp "$GUI_DIR/assets/${APP_SLUG}.png" "$APPDIR/${APP_SLUG}.png"
+  cp "$GUI_DIR/assets/${APP_SLUG}.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/${APP_SLUG}.png"
+  ln -sf "${APP_SLUG}.png" "$APPDIR/.DirIcon"
+else
+  ln -sf "${APP_SLUG}.svg" "$APPDIR/.DirIcon"
+fi
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate "$APPDIR/${APP_SLUG}.desktop"

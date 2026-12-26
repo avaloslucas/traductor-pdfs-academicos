@@ -34,6 +34,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_ID: &str = "traductor-pdf-a-html";
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/traductor-pdf-a-html.png");
 const APP_AUTHOR: &str = "Avalos Lucas Serafín";
 const APP_EMAIL: &str = "avaloslucas@gmail.com";
 const MAX_LOGS: usize = 2000;
@@ -3462,6 +3464,16 @@ impl eframe::App for TraductorApp {
     }
 }
 
+fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(std::sync::Arc::new(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }))
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -3522,15 +3534,20 @@ fn main() -> eframe::Result<()> {
 
     let cfg_lang = AppConfig::load().ui_language;
     let window_title = format!("{} v{APP_VERSION}", app_title(cfg_lang));
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id(APP_ID)
+        .with_inner_size([1060.0, 695.0])
+        .with_min_inner_size([860.0, 580.0])
+        .with_title(&window_title);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1060.0, 695.0])
-            .with_min_inner_size([860.0, 580.0])
-            .with_title(&window_title),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
-        &window_title,
+        APP_ID,
         options,
         Box::new(move |cc| Ok(Box::new(TraductorApp::new(cc, initial_pdf)))),
     )

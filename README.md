@@ -1,16 +1,18 @@
-# Traductor de PDFs Académicos — Motor HTML y GUI (v1.6.2)
+# Traductor de PDFs Académicos — Motor HTML y GUI (v1.6.3)
 
 Aplicación de escritorio en **Rust (`egui`/`eframe`)** empaquetada como `.AppImage` autocontenida (**Traductor PDF a HTML**) junto con la plantilla de carpeta y el motor Python/HTML/CSS/JS para **organizar, extraer, traducir (o convertir directamente sin IA), validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y 100% offline**.
 
-📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.6.2)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
+📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.6.3)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación GUI (`traductor-gui/`), la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
 
-## Novedades de la última versión (v1.6.2)
+## Novedades de la última versión (v1.6.3)
 
-- **Repositorio GitHub corregido por defecto:** la ventana *Acerca de → Instalación y actualizaciones (`appimage-setup`)* ahora apunta a `avaloslucas/traductor-pdfs-academicos` (corrigiendo el valor previo `avaloslucas/traductor-pdf-a-html` que devolvía HTTP 404).
-- **Migración automática de configuración guardada:** cualquier instalación anterior que tuviera guardado `avaloslucas/traductor-pdf-a-html` en `config.json` se corrige automáticamente al iniciar.
-- **Ayuda y ejemplos actualizados:** alineados los mensajes del actualizador y `appimage-setup` con el repositorio público real. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Corrección del icono en GNOME Dash (Wayland y X11):**
+  - Configurado `app_id` / `WM_CLASS` estable (`traductor-pdf-a-html`) en `eframe::run_native` y `ViewportBuilder::with_app_id`.
+  - Icono PNG 256×256 (`traductor-pdf-a-html.png`) embebido directamente en la ventana vía `ViewportBuilder::with_icon` e incluido en la `.AppImage` (`256x256/apps/` y `.DirIcon`).
+  - Añadido `StartupWMClass=traductor-pdf-a-html` en `assets/traductor-pdf-a-html.desktop` y en el `.desktop` generado por `appimage-setup`.
+  - `appimage-setup` prioriza ahora el icono exacto definido en `Icon=` del `.desktop` (y `.DirIcon`). Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## Estructura de la carpeta
 

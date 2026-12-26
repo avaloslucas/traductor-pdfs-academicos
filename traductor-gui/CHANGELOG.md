@@ -1,5 +1,12 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.6.3 — 2026-12-26
+- **Corrección del icono en GNOME Dash (Wayland y X11)**:
+  - `app_id` / `WM_CLASS` estable (`traductor-pdf-a-html`) configurado en `eframe::run_native` y `ViewportBuilder::with_app_id`.
+  - Icono PNG 256×256 (`traductor-pdf-a-html.png`) embebido directamente en la ventana vía `ViewportBuilder::with_icon` e incluido en la `.AppImage` (`256x256/apps/` y `.DirIcon`).
+  - `StartupWMClass=traductor-pdf-a-html` añadido tanto a `assets/traductor-pdf-a-html.desktop` como al `.desktop` generado por `appimage-setup`.
+  - `appimage-setup` ahora prioriza el icono exacto indicado en `Icon=` del `.desktop` (y `.DirIcon`) en lugar de un `find | head -n 1`.
+
 ## v1.6.2 — 2026-12-26
 - **Repositorio oficial de actualizaciones corregido**: el campo GitHub predeterminado ahora apunta a `avaloslucas/traductor-pdfs-academicos` (con migración automática al iniciar si el usuario ya tenía guardado `avaloslucas/traductor-pdf-a-html` en `config.json`).
 
