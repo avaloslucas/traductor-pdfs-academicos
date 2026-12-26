@@ -101,6 +101,7 @@ def main():
     html = re.sub(r'src="([^"]+\.(?:png|jpg|jpeg|webp|gif))"', inline_img, html, flags=re.I)
 
     out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
     size_mb = out_path.stat().st_size / (1024 * 1024)
     print(f"Archivo único generado: {out_path} ({size_mb:.1f} MB) | {embedded} imágenes embebidas | {missing} faltantes")

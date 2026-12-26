@@ -28,6 +28,11 @@
   --accent-primary: #0d3254;
   --accent-secondary: #165a8a;
   --accent-soft: #e9f2f9;
+  --table-head-bg: #0d3254;
+  --table-head-border: #09233b;
+  --portada-bg: linear-gradient(140deg, #091a2c 0%, #0d3254 58%, #144d78 100%);
+  --portada-accent: #f6d365;
+  --brand-mark-bg: linear-gradient(135deg, #0d3254, #165a8a);
 
   --accent-gold: #a9780a;
   --accent-gold-bg: #fcf8eb;
@@ -119,6 +124,203 @@
   --mark-border: #e0b341;
   --shadow-card: 0 2px 16px rgba(0, 0, 0, 0.35);
   --shadow-topbar: 0 1px 0 var(--border-light), 0 4px 16px rgba(0, 0, 0, 0.3);
+  --table-head-bg: #162e47;
+  --table-head-border: #0e1e30;
+  --portada-bg: linear-gradient(140deg, #08121f 0%, #0e243b 58%, #15395c 100%);
+}
+
+/* Tema Marfil Editorial — Estilo Lancet / NEJM */
+[data-theme="ivory"] {
+  --bg-page: #f2ede4;
+  --bg-surface: #faf8f3;
+  --bg-elevated: #fdfcf8;
+  --bg-muted: #f2ece1;
+  --bg-topbar: #faf8f3;
+  --bg-sidebar: #221c1b;
+  --bg-sidebar-elev: #2d2523;
+  --bg-sidebar-hover: #3b302d;
+  --bg-sidebar-active: #7a2135;
+  --border-sidebar: rgba(255, 255, 255, 0.09);
+  --text-sidebar: #e9dfd9;
+  --text-sidebar-muted: #b8a69e;
+  --text-main: #231f1e;
+  --text-secondary: #4a413e;
+  --text-muted: #70645f;
+  --accent-primary: #6d1b2d;
+  --accent-secondary: #8c283e;
+  --accent-soft: #f5e8eb;
+  --accent-gold: #9a6d0d;
+  --accent-gold-bg: #fbf6e8;
+  --accent-gold-border: #cfb05a;
+  --accent-gold-text: #654505;
+  --accent-guide: #1c5c4c;
+  --accent-guide-bg: #ecf5f2;
+  --accent-guide-border: #3a8572;
+  --accent-guide-text: #144438;
+  --border-light: #e2d9cb;
+  --border-mid: #cbbda9;
+  --shadow-card: 0 1px 2px rgba(35, 31, 30, 0.04), 0 8px 24px rgba(35, 31, 30, 0.06);
+  --table-head-bg: #6d1b2d;
+  --table-head-border: #4d111f;
+  --portada-bg: linear-gradient(140deg, #2a0d14 0%, #5a1625 56%, #7c2337 100%);
+  --brand-mark-bg: linear-gradient(135deg, #6d1b2d, #942a41);
+}
+
+/* Tema Noche OLED — Negro puro para lectura nocturna */
+[data-theme="oled"] {
+  --bg-page: #000000;
+  --bg-surface: #090b0e;
+  --bg-elevated: #11141a;
+  --bg-muted: #11151c;
+  --bg-topbar: #050709;
+  --bg-sidebar: #030406;
+  --bg-sidebar-elev: #0b0d12;
+  --bg-sidebar-hover: #151a24;
+  --bg-sidebar-active: #1a5c96;
+  --border-sidebar: rgba(255, 255, 255, 0.08);
+  --text-sidebar: #d7e2ee;
+  --text-sidebar-muted: #8496a9;
+  --text-main: #e6edf3;
+  --text-secondary: #b6c3d1;
+  --text-muted: #8293a6;
+  --accent-primary: #79c0ff;
+  --accent-secondary: #58a6ff;
+  --accent-soft: #102033;
+  --accent-gold: #e3b341;
+  --accent-gold-bg: #1a1508;
+  --accent-gold-border: #9e7419;
+  --accent-gold-text: #f3d078;
+  --accent-guide: #3fb998;
+  --accent-guide-bg: #081a17;
+  --accent-guide-border: #1e7c6a;
+  --accent-guide-text: #7ce6cb;
+  --border-light: #1b222c;
+  --border-mid: #2a3442;
+  --mark-bg: rgba(227, 179, 65, 0.26);
+  --mark-border: #e3b341;
+  --shadow-card: 0 0 0 1px #161c24;
+  --shadow-topbar: 0 1px 0 #1b222c;
+  --table-head-bg: #112236;
+  --table-head-border: #1b3452;
+  --portada-bg: linear-gradient(140deg, #04070c 0%, #0b1829 60%, #122947 100%);
+  --brand-mark-bg: linear-gradient(135deg, #102b47, #1d5d96);
+}
+
+/* Tema Nord Azul — Paleta ártica de bajo deslumbramiento */
+[data-theme="nord"] {
+  --bg-page: #242933;
+  --bg-surface: #2e3440;
+  --bg-elevated: #343b49;
+  --bg-muted: #353c4a;
+  --bg-topbar: #272c36;
+  --bg-sidebar: #1f242d;
+  --bg-sidebar-elev: #252b36;
+  --bg-sidebar-hover: #323a49;
+  --bg-sidebar-active: #4c7399;
+  --border-sidebar: rgba(216, 222, 233, 0.08);
+  --text-sidebar: #d8dee9;
+  --text-sidebar-muted: #8fa1b9;
+  --text-main: #e5e9f0;
+  --text-secondary: #c2cbd9;
+  --text-muted: #93a1b5;
+  --accent-primary: #88c0d0;
+  --accent-secondary: #81a1c1;
+  --accent-soft: #354152;
+  --accent-gold: #ebcb8b;
+  --accent-gold-bg: #363229;
+  --accent-gold-border: #b3965b;
+  --accent-gold-text: #f2dca8;
+  --accent-guide: #8fbcbb;
+  --accent-guide-bg: #29383a;
+  --accent-guide-border: #5c8a8a;
+  --accent-guide-text: #a8d8d6;
+  --border-light: #3e4756;
+  --border-mid: #4c566a;
+  --mark-bg: rgba(235, 203, 139, 0.25);
+  --mark-border: #ebcb8b;
+  --shadow-card: 0 2px 16px rgba(15, 19, 26, 0.35);
+  --shadow-topbar: 0 1px 0 var(--border-light), 0 4px 16px rgba(15, 19, 26, 0.28);
+  --table-head-bg: #3b475c;
+  --table-head-border: #2e3747;
+  --portada-bg: linear-gradient(140deg, #1d222b 0%, #2b3545 55%, #3b4f68 100%);
+  --brand-mark-bg: linear-gradient(135deg, #3b536e, #5e81ac);
+}
+
+/* Tema Quirófano Verde — Verde salvia clínico relajante */
+[data-theme="sage"] {
+  --bg-page: #ebf2ee;
+  --bg-surface: #f8fbf9;
+  --bg-elevated: #ffffff;
+  --bg-muted: #edf4f0;
+  --bg-topbar: #f8fbf9;
+  --bg-sidebar: #0e2620;
+  --bg-sidebar-elev: #14332b;
+  --bg-sidebar-hover: #1c4439;
+  --bg-sidebar-active: #1f6e5a;
+  --border-sidebar: rgba(255, 255, 255, 0.09);
+  --text-sidebar: #d9ebe5;
+  --text-sidebar-muted: #8cb5a9;
+  --text-main: #182924;
+  --text-secondary: #3b544c;
+  --text-muted: #5d786f;
+  --accent-primary: #114d3f;
+  --accent-secondary: #1b6e5a;
+  --accent-soft: #e3f2ec;
+  --accent-gold: #a0720b;
+  --accent-gold-bg: #fbf7e9;
+  --accent-gold-border: #d1a530;
+  --accent-gold-text: #6b4b04;
+  --accent-guide: #0f5f52;
+  --accent-guide-bg: #e5f5f1;
+  --accent-guide-border: #228775;
+  --accent-guide-text: #0a443a;
+  --border-light: #d2e2da;
+  --border-mid: #b4ccc0;
+  --shadow-card: 0 1px 2px rgba(14, 38, 32, 0.04), 0 8px 26px rgba(14, 38, 32, 0.055);
+  --table-head-bg: #114d3f;
+  --table-head-border: #0a362c;
+  --portada-bg: linear-gradient(140deg, #091d18 0%, #114236 58%, #1a6653 100%);
+  --brand-mark-bg: linear-gradient(135deg, #114d3f, #1d7560);
+}
+
+/* Tema Alto Contraste — Máxima legibilidad WCAG AAA */
+[data-theme="contrast"] {
+  --bg-page: #f0f0f0;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-muted: #f5f5f5;
+  --bg-topbar: #ffffff;
+  --bg-sidebar: #000000;
+  --bg-sidebar-elev: #111111;
+  --bg-sidebar-hover: #222222;
+  --bg-sidebar-active: #0044aa;
+  --border-sidebar: rgba(255, 255, 255, 0.25);
+  --text-sidebar: #ffffff;
+  --text-sidebar-muted: #d4d4d4;
+  --text-main: #000000;
+  --text-secondary: #1a1a1a;
+  --text-muted: #333333;
+  --accent-primary: #002b73;
+  --accent-secondary: #0044aa;
+  --accent-soft: #e6f0ff;
+  --accent-gold: #7a4f00;
+  --accent-gold-bg: #fff9db;
+  --accent-gold-border: #8a5a00;
+  --accent-gold-text: #4d3200;
+  --accent-guide: #00553c;
+  --accent-guide-bg: #e6f7f1;
+  --accent-guide-border: #00553c;
+  --accent-guide-text: #003828;
+  --border-light: #888888;
+  --border-mid: #333333;
+  --mark-bg: #ffeb3b;
+  --mark-border: #000000;
+  --shadow-card: 0 0 0 2px #000000;
+  --shadow-topbar: 0 2px 0 #000000;
+  --table-head-bg: #000000;
+  --table-head-border: #000000;
+  --portada-bg: linear-gradient(140deg, #000000 0%, #00235e 100%);
+  --brand-mark-bg: #000000;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -195,7 +397,7 @@ body.lightbox-open {
   width: 28px;
   height: 28px;
   border-radius: 6px;
-  background: linear-gradient(135deg, #0d3254, #165a8a);
+  background: var(--brand-mark-bg, linear-gradient(135deg, #0d3254, #165a8a));
   color: #fff;
   display: inline-flex;
   align-items: center;
@@ -906,7 +1108,9 @@ mark.indispensable {
   transition: box-shadow 0.16s ease;
 }
 
-[data-theme="dark"] .fig-medica img {
+[data-theme="dark"] .fig-medica img,
+[data-theme="oled"] .fig-medica img,
+[data-theme="nord"] .fig-medica img {
   filter: brightness(0.95);
 }
 
@@ -981,7 +1185,7 @@ mark.indispensable {
 }
 
 .tabla-medica thead th {
-  background: #0d3254;
+  background: var(--table-head-bg, #0d3254);
   color: #f4f7fa;
   font-weight: 700;
   font-size: 0.76rem;
@@ -989,7 +1193,7 @@ mark.indispensable {
   letter-spacing: 0.03em;
   text-align: left;
   padding: 10px 12px;
-  border-bottom: 2px solid #09233b;
+  border-bottom: 2px solid var(--table-head-border, #09233b);
   border-right: 1px solid rgba(255, 255, 255, 0.12);
   vertical-align: bottom;
 }
@@ -1138,7 +1342,7 @@ mark.indispensable {
 .portada-libro {
   max-width: var(--content-max);
   margin: 0 auto 32px;
-  background: linear-gradient(140deg, #091a2c 0%, #0d3254 58%, #144d78 100%);
+  background: var(--portada-bg, linear-gradient(140deg, #091a2c 0%, #0d3254 58%, #144d78 100%));
   color: #ffffff;
   border-radius: 12px;
   padding: 46px 50px 38px;
@@ -1565,12 +1769,24 @@ mark.indispensable {
 .user-mark[data-style="ul-blue"]   { background: transparent; border-bottom: 2.2px solid #1d6fa5; color: inherit; }
 .user-mark[data-style="ul-red"]    { background: transparent; border-bottom: 2.2px solid #c53030; color: inherit; }
 
-[data-theme="dark"] .user-mark[data-style="hl-yellow"] { background: rgba(250, 204, 21, 0.34); color: #f8fafc; }
-[data-theme="dark"] .user-mark[data-style="hl-green"]  { background: rgba(74, 222, 128, 0.30); color: #f8fafc; }
-[data-theme="dark"] .user-mark[data-style="hl-blue"]   { background: rgba(56, 189, 248, 0.32); color: #f8fafc; }
-[data-theme="dark"] .user-mark[data-style="hl-pink"]   { background: rgba(244, 114, 182, 0.30); color: #f8fafc; }
-[data-theme="dark"] .user-mark[data-style="ul-blue"]   { border-bottom-color: #60a5fa; }
-[data-theme="dark"] .user-mark[data-style="ul-red"]    { border-bottom-color: #f87171; }
+[data-theme="dark"] .user-mark[data-style="hl-yellow"],
+[data-theme="oled"] .user-mark[data-style="hl-yellow"],
+[data-theme="nord"] .user-mark[data-style="hl-yellow"] { background: rgba(250, 204, 21, 0.34); color: #f8fafc; }
+[data-theme="dark"] .user-mark[data-style="hl-green"],
+[data-theme="oled"] .user-mark[data-style="hl-green"],
+[data-theme="nord"] .user-mark[data-style="hl-green"]  { background: rgba(74, 222, 128, 0.30); color: #f8fafc; }
+[data-theme="dark"] .user-mark[data-style="hl-blue"],
+[data-theme="oled"] .user-mark[data-style="hl-blue"],
+[data-theme="nord"] .user-mark[data-style="hl-blue"]   { background: rgba(56, 189, 248, 0.32); color: #f8fafc; }
+[data-theme="dark"] .user-mark[data-style="hl-pink"],
+[data-theme="oled"] .user-mark[data-style="hl-pink"],
+[data-theme="nord"] .user-mark[data-style="hl-pink"]   { background: rgba(244, 114, 182, 0.30); color: #f8fafc; }
+[data-theme="dark"] .user-mark[data-style="ul-blue"],
+[data-theme="oled"] .user-mark[data-style="ul-blue"],
+[data-theme="nord"] .user-mark[data-style="ul-blue"]   { border-bottom-color: #60a5fa; }
+[data-theme="dark"] .user-mark[data-style="ul-red"],
+[data-theme="oled"] .user-mark[data-style="ul-red"],
+[data-theme="nord"] .user-mark[data-style="ul-red"]    { border-bottom-color: #f87171; }
 
 .user-mark.has-note::after {
   content: "";
@@ -1582,7 +1798,9 @@ mark.indispensable {
   margin-left: 2px;
   vertical-align: super;
 }
-[data-theme="dark"] .user-mark.has-note::after { background: #7cc4fa; }
+[data-theme="dark"] .user-mark.has-note::after,
+[data-theme="oled"] .user-mark.has-note::after,
+[data-theme="nord"] .user-mark.has-note::after { background: #7cc4fa; }
 
 /* Barra flotante de selección */
 .hl-toolbar {
@@ -1789,3 +2007,82 @@ mark.indispensable {
   margin-right: 5px;
 }
 .abbr-tt-lang.en { background: rgba(56, 189, 248, 0.22); color: #bae6fd; }
+
+/* =====================================================================
+   SELECTOR DESPLEGABLE DE TEMAS EDITORIALES
+   ===================================================================== */
+.theme-picker {
+  position: relative;
+  display: inline-flex;
+}
+
+.theme-menu {
+  display: none;
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 224px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-mid);
+  border-radius: 8px;
+  padding: 6px;
+  box-shadow: 0 12px 32px rgba(8, 18, 30, 0.26);
+  z-index: 1400;
+  font-family: var(--font-sans);
+}
+
+.theme-picker.open .theme-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.theme-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 6px 9px;
+  color: var(--text-main);
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.theme-option:hover {
+  background: var(--accent-soft);
+  border-color: var(--border-light);
+}
+
+.theme-option.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-secondary);
+  font-weight: 700;
+  color: var(--accent-primary);
+}
+
+.theme-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(128, 128, 128, 0.45);
+  flex-shrink: 0;
+  box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.15);
+}
+
+.theme-option-check {
+  margin-left: auto;
+  font-size: 0.72rem;
+  color: var(--accent-secondary);
+  opacity: 0;
+}
+
+.theme-option.active .theme-option-check {
+  opacity: 1;
+}

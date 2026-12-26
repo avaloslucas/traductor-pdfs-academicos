@@ -1,0 +1,13 @@
+{
+  "name": "Traductor Médico PDF a HTML",
+  "version": "1.0.0",
+  "arch": "x86_64",
+  "filename": "Traductor_Medico-v1.0.0-x86_64.AppImage",
+  "sha256": "c3a6c9267c8e4b01e7d96e7a3eb7834c5a9aeec1413e49f76be47be67c4ab06d",
+  "size_bytes": 142109176,
+  "size_mb": 135.5,
+  "built_at_utc": "2026-12-26T14:53:00Z",
+  "git_commit": "472e1f3",
+  "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11) (built from a source tarball)",
+  "embedded_python": "Python 3.12.9, PyMuPDF 2.3, Pillow 13.0.0, numpy 2.5.5"
+}

@@ -15,32 +15,76 @@
   const btnTop = document.getElementById("btn-back-top");
   const crumbEl = document.getElementById("brand-crumb");
 
-  // ---------- Theme Switcher (Claro clínico / Sepia / Oscuro guardia) ----------
+  // ---------- Theme Switcher (8 temas editoriales + selector desplegable) ----------
   const bookSlug = (body && body.dataset && body.dataset.bookSlug) ? body.dataset.bookSlug.replace(/[^a-z0-9_-]/gi, "_") : "zipes";
   const defaultCrumb = (body && body.dataset && body.dataset.defaultCrumb) || ("Edición académica · " + (document.querySelectorAll("article.articulo-medico").length || 32) + " capítulos");
-  const themes = ["light", "sepia", "dark"];
-  const themeLabels = { light: "Claro", sepia: "Sepia", dark: "Oscuro" };
-  let curTheme = localStorage.getItem(bookSlug + "_theme") || localStorage.getItem("zipes_theme") || "light";
-  if (!themes.includes(curTheme)) curTheme = "light";
+  const themes = ["light", "sepia", "ivory", "sage", "contrast", "dark", "nord", "oled"];
+  const themeLabels = {
+    light: "Claro",
+    sepia: "Sepia",
+    ivory: "Marfil",
+    sage: "Quirófano",
+    contrast: "Contraste",
+    dark: "Oscuro",
+    nord: "Nord",
+    oled: "OLED",
+  };
+  const defaultTheme = (body && body.dataset && body.dataset.defaultTheme && themes.includes(body.dataset.defaultTheme))
+    ? body.dataset.defaultTheme
+    : "light";
+  let curTheme = localStorage.getItem(bookSlug + "_theme") || defaultTheme;
+  if (!themes.includes(curTheme)) curTheme = defaultTheme;
 
-  function applyTheme(t) {
+  const themePicker = document.getElementById("theme-picker");
+  const themeMenu = document.getElementById("theme-menu");
+  const btnTheme = document.getElementById("btn-theme");
+
+  function applyTheme(t, persist) {
+    if (!themes.includes(t)) t = "light";
+    curTheme = t;
     if (t === "light") htmlEl.removeAttribute("data-theme");
     else htmlEl.setAttribute("data-theme", t);
-    const btnTheme = document.getElementById("btn-theme");
     if (btnTheme) {
       const lbl = btnTheme.querySelector(".theme-lbl");
-      if (lbl) lbl.textContent = themeLabels[t];
-      btnTheme.title = "Tema de lectura: " + themeLabels[t] + " (clic para cambiar)";
+      if (lbl) lbl.textContent = themeLabels[t] || t;
+      btnTheme.title = "Tema de lectura: " + (themeLabels[t] || t);
     }
-    localStorage.setItem(bookSlug + "_theme", t);
+    if (themeMenu) {
+      themeMenu.querySelectorAll(".theme-option").forEach((opt) => {
+        opt.classList.toggle("active", opt.dataset.themeOpt === t);
+      });
+    }
+    if (persist) localStorage.setItem(bookSlug + "_theme", t);
   }
-  applyTheme(curTheme);
-  const btnTheme = document.getElementById("btn-theme");
+  applyTheme(curTheme, false);
+
   if (btnTheme) {
-    btnTheme.addEventListener("click", () => {
-      curTheme = themes[(themes.indexOf(curTheme) + 1) % themes.length];
-      applyTheme(curTheme);
-    });
+    if (themePicker && themeMenu) {
+      btnTheme.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const open = themePicker.classList.toggle("open");
+        btnTheme.setAttribute("aria-expanded", String(open));
+      });
+      themeMenu.querySelectorAll(".theme-option").forEach((opt) => {
+        opt.addEventListener("click", (e) => {
+          e.stopPropagation();
+          applyTheme(opt.dataset.themeOpt || "light", true);
+          themePicker.classList.remove("open");
+          btnTheme.setAttribute("aria-expanded", "false");
+        });
+      });
+      document.addEventListener("click", (e) => {
+        if (!themePicker.contains(e.target)) {
+          themePicker.classList.remove("open");
+          btnTheme.setAttribute("aria-expanded", "false");
+        }
+      });
+    } else {
+      btnTheme.addEventListener("click", () => {
+        const next = themes[(themes.indexOf(curTheme) + 1) % themes.length];
+        applyTheme(next, true);
+      });
+    }
   }
 
   // ---------- Sidebar Hide / Show (persisted) ----------
@@ -1300,6 +1344,8 @@
       hideHlToolbar();
       hideTooltip();
       marksModal?.classList.remove("open");
+      themePicker?.classList.remove("open");
+      btnTheme?.setAttribute("aria-expanded", "false");
     } else if (e.key === "/" && !inInput) {
       e.preventDefault();
       openSearch();

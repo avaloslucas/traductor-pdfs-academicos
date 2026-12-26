@@ -147,6 +147,9 @@ def parse_libro_arg(args):
         if args[i] == "--libro" and i + 1 < len(args):
             libro_dir = Path("libros") / args[i + 1]
             i += 2
+        elif args[i] == "--base-dir" and i + 1 < len(args):
+            libro_dir = Path(args[i + 1])
+            i += 2
         else:
             rest.append(args[i])
             i += 1

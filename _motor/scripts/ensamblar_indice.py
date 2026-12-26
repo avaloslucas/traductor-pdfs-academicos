@@ -117,29 +117,94 @@ def build_search_records(cap_num: int, cap_title: str, article_html: str):
     return recs
 
 
+THEME_CATALOG = [
+    ("light", "Claro clínico", "#f2f5f8", "#0d3254"),
+    ("sepia", "Sepia estudio", "#f9f5ec", "#6e4e2a"),
+    ("ivory", "Marfil editorial", "#faf8f3", "#6d1b2d"),
+    ("sage", "Quirófano verde", "#f8fbf9", "#114d3f"),
+    ("contrast", "Alto contraste", "#ffffff", "#000000"),
+    ("dark", "Oscuro guardia", "#111b27", "#5ba4df"),
+    ("nord", "Nord azul", "#2e3440", "#88c0d0"),
+    ("oled", "Noche OLED", "#000000", "#79c0ff"),
+]
+
+
+def render_theme_picker(default_theme: str) -> str:
+    label_map = {
+        "light": "Claro",
+        "sepia": "Sepia",
+        "ivory": "Marfil",
+        "sage": "Quirófano",
+        "contrast": "Contraste",
+        "dark": "Oscuro",
+        "nord": "Nord",
+        "oled": "OLED",
+    }
+    cur_label = label_map.get(default_theme, "Claro")
+    opts = []
+    for tid, tname, bg, acc in THEME_CATALOG:
+        act = " active" if tid == default_theme else ""
+        opts.append(
+            f'<button class="theme-option{act}" type="button" data-theme-opt="{tid}">'
+            f'<span class="theme-swatch" style="background:linear-gradient(135deg,{bg} 50%,{acc} 50%);"></span>'
+            f'<span>{tname}</span>'
+            f'<span class="theme-option-check">✓</span>'
+            f'</button>'
+        )
+    return (
+        '<div class="theme-picker" id="theme-picker">'
+        '<button class="btn-ui" id="btn-theme" type="button" aria-expanded="false" title="Elegir tema de lectura">'
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>'
+        f'<span class="theme-lbl hide-sm">{cur_label}</span>'
+        '</button>'
+        f'<div class="theme-menu" id="theme-menu" role="menu">{"".join(opts)}</div>'
+        '</div>'
+    )
+
+
 def main():
     global CAP_DIR, OUT_INDEX, SEARCH_JS
     import argparse
     from html import escape
     ap = argparse.ArgumentParser(description="Ensambla capítulos en un index.html maestro.")
     ap.add_argument("--libro", default=None, help="Slug del libro bajo libros/<slug>/")
+    ap.add_argument("--base-dir", default=None, help="Directorio de trabajo aislado (alternativa a --libro)")
     ap.add_argument("--titulo", default="", help="Título principal del libro")
     ap.add_argument("--subtitulo", default="", help="Subtítulo / autores / edición")
     ap.add_argument("--kicker", default="", help="Etiqueta superior de portada")
+    ap.add_argument("--tema", default="", help="Tema predeterminado del HTML final (light, sepia, ivory, sage, contrast, dark, nord, oled)")
+    ap.add_argument("--modo-portada", choices=["imagen", "editorial", "ninguna"], default="", help="Modo de portada principal")
     ap.add_argument("--ecg", action="store_true", help="Mostrar trazado ECG decorativo en portada")
+    ap.add_argument("--sin-ecg", action="store_true", help="Ocultar trazado ECG decorativo en portada")
     args = ap.parse_args()
 
-    libro_dir = Path("libros") / args.libro if args.libro else Path(".")
+    if args.base_dir:
+        libro_dir = Path(args.base_dir)
+    elif args.libro:
+        libro_dir = Path("libros") / args.libro
+    else:
+        libro_dir = Path(".")
+
     meta = {}
     meta_path = libro_dir / "libro_meta.json"
     if meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
-    book_slug = args.libro or meta.get("slug", "")
+    valid_themes = {t[0] for t in THEME_CATALOG}
+    book_slug = args.libro or meta.get("slug", "") or libro_dir.name
     book_title = args.titulo or meta.get("titulo") or "Arritmología y Electrofisiología Clínica"
     book_subtitle = args.subtitulo or meta.get("subtitulo") or "Complemento de <em>Braunwald's Heart Disease</em> · Douglas P. Zipes, José Jalife, William G. Stevenson (Elsevier, 3.ª edición, 2018)"
     book_kicker = args.kicker or meta.get("kicker") or "Edición Académica Médica en Español"
-    show_ecg = args.ecg or bool(meta.get("mostrar_ecg", not bool(meta)))
+    default_theme = args.tema or meta.get("tema_defecto", "light")
+    if default_theme not in valid_themes:
+        default_theme = "light"
+    modo_portada = args.modo_portada or meta.get("modo_portada", "imagen")
+    if args.sin_ecg:
+        show_ecg = False
+    elif args.ecg:
+        show_ecg = True
+    else:
+        show_ecg = bool(meta.get("mostrar_ecg", not bool(meta)))
 
     CAP_DIR = libro_dir / "salida_html/capitulos"
     OUT_INDEX = libro_dir / "salida_html/index.html"
@@ -223,8 +288,10 @@ def main():
 
     default_crumb = f"Edición académica · {n_caps} capítulos"
     slug_attr = f' data-book-slug="{escape(book_slug)}"' if book_slug else ""
+    theme_body_attr = f' data-default-theme="{escape(default_theme)}"'
+    html_theme_attr = "" if default_theme == "light" else f' data-theme="{escape(default_theme)}"'
     cover_path = libro_dir / "salida_html/assets/img/portada.png"
-    has_cover = cover_path.exists()
+    has_cover = (modo_portada == "imagen") and cover_path.exists()
     portada_cls = "portada-libro con-imagen" if has_cover else "portada-libro"
     cover_html = (
         f'<div class="portada-cover-wrap">'
@@ -241,15 +308,40 @@ def main():
         if show_ecg
         else ""
     )
+    if modo_portada == "ninguna":
+        portada_section_html = ""
+        top_anchor = "#tabla-contenidos-rapida"
+        toc_top_label = "Tabla de Contenidos"
+    else:
+        top_anchor = "#portada"
+        toc_top_label = "Portada y Tabla de Contenidos"
+        portada_section_html = (
+            f'    <section class="{portada_cls}" id="portada">\n'
+            f'      <div class="portada-body">\n'
+            f'        <div class="portada-kicker">{escape(book_kicker)}</div>\n'
+            f'        <h1>{escape(book_title)}</h1>\n'
+            f'        <p class="portada-sub">{book_subtitle}</p>\n'
+            f'        {ecg_svg}\n'
+            f'        <div class="portada-stats">\n'
+            f'          <div class="stat-card"><strong>{n_caps}</strong><span>Capítulos completos</span></div>\n'
+            f'          <div class="stat-card"><strong>{total_figs:,}</strong><span>Figuras e imágenes</span></div>\n'
+            f'          <div class="stat-card"><strong>{total_tbls:,}</strong><span>Tablas científicas</span></div>\n'
+            f'          <div class="stat-card"><strong>{total_words:,}</strong><span>Palabras</span></div>\n'
+            f'        </div>\n'
+            f'      </div>\n'
+            f'      {cover_html}\n'
+            f'    </section>\n'
+        )
+    theme_picker_html = render_theme_picker(default_theme)
     index_html = f"""<!DOCTYPE html>
-<html lang="es">
+<html lang="es"{html_theme_attr}>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{escape(book_title)}</title>
   <link rel="stylesheet" href="assets/css/academico.css">
 </head>
-<body{slug_attr} data-default-crumb="{escape(default_crumb)}">
+<body{slug_attr}{theme_body_attr} data-default-crumb="{escape(default_crumb)}">
   <div id="progress-bar"></div>
 
   <header class="topbar">
@@ -257,7 +349,7 @@ def main():
       <button class="btn-ui icon-only" id="btn-toggle-sidebar" aria-expanded="true" title="Mostrar u ocultar barra lateral (Ctrl+B o [)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
       </button>
-      <a class="brand-group" href="#portada">
+      <a class="brand-group" href="{top_anchor}">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="2 13 6 13 8.5 7 12 18 15 10 17.5 13 22 13"/></svg>
         </span>
@@ -280,10 +372,7 @@ def main():
         <span class="hide-sm">Mis marcas</span>
         <span class="marks-count" id="marks-count" data-n="0"></span>
       </button>
-      <button class="btn-ui" id="btn-theme" title="Cambiar tema de lectura (Claro / Sepia / Oscuro)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-        <span class="theme-lbl hide-sm">Claro</span>
-      </button>
+      {theme_picker_html}
       <button class="btn-ui icon-only" onclick="window.print()" title="Imprimir o guardar como PDF">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
       </button>
@@ -316,29 +405,14 @@ def main():
     </div>
     <nav class="sidebar-scroll" aria-label="Capítulos y secciones">
       <ul class="toc-list">
-        <li><a href="#portada"><span class="toc-cap-badge">IN</span><span>Portada y Tabla de Contenidos</span></a></li>
+        <li><a href="{top_anchor}"><span class="toc-cap-badge">IN</span><span>{toc_top_label}</span></a></li>
         {''.join(toc_html)}
       </ul>
     </nav>
   </aside>
 
   <main class="main-shell">
-    <section class="{portada_cls}" id="portada">
-      <div class="portada-body">
-        <div class="portada-kicker">{escape(book_kicker)}</div>
-        <h1>{escape(book_title)}</h1>
-        <p class="portada-sub">{book_subtitle}</p>
-        {ecg_svg}
-        <div class="portada-stats">
-          <div class="stat-card"><strong>{n_caps}</strong><span>Capítulos completos</span></div>
-          <div class="stat-card"><strong>{total_figs:,}</strong><span>Figuras e imágenes</span></div>
-          <div class="stat-card"><strong>{total_tbls:,}</strong><span>Tablas científicas</span></div>
-          <div class="stat-card"><strong>{total_words:,}</strong><span>Palabras</span></div>
-        </div>
-      </div>
-      {cover_html}
-    </section>
-
+{portada_section_html}
     <section class="articulo-medico" id="tabla-contenidos-rapida" style="padding:30px 36px;">
       <h2 style="margin-top:0;">Tabla de contenidos interactiva</h2>
       <p style="font-family:var(--font-sans);font-size:0.84rem;color:var(--text-muted);margin-bottom:16px;text-align:left;">

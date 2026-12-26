@@ -12,13 +12,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-import os
-PY = os.environ.get("PDF_PYTHON") or sys.executable
+PDF2ZH_PY = Path("/var/home/lucas/.local/share/uv/tools/pdf2zh/bin/python")
+PY = str(PDF2ZH_PY) if PDF2ZH_PY.exists() else sys.executable
 SCRIPTS = Path(__file__).resolve().parent
 
 
-def stitch_chapter(cnum: int, libro: str | None = None):
-    base = Path("libros") / libro if libro else Path(".")
+def stitch_chapter(cnum: int, libro: str | None = None, base_dir: str | None = None):
+    if base_dir:
+        base = Path(base_dir)
+    elif libro:
+        base = Path("libros") / libro
+    else:
+        base = Path(".")
     slug = f"cap_{cnum:02d}"
     cdir = base / "work" / slug / "chunks"
     parts = sorted(cdir.glob("part_*.html"))
@@ -46,26 +51,31 @@ def stitch_chapter(cnum: int, libro: str | None = None):
     out.write_text(combined, encoding="utf-8")
     print(f"Unidas {len(parts)} partes -> {out} ({len(combined):,} bytes)")
 
-    flag = ["--libro", libro] if libro else []
-    subprocess.run([PY, str(SCRIPTS / "envolver_capitulo.py"), *flag, str(cnum)], check=True)
-    res = subprocess.run([PY, str(SCRIPTS / "validar_html.py"), *flag, str(cnum)])
+    flag = ["--base-dir", base_dir] if base_dir else (["--libro", libro] if libro else [])
+    py_exe = sys.executable if Path(sys.executable).exists() else PY
+    subprocess.run([py_exe, str(SCRIPTS / "envolver_capitulo.py"), *flag, str(cnum)], check=True)
+    res = subprocess.run([py_exe, str(SCRIPTS / "validar_html.py"), *flag, str(cnum)])
     return res.returncode == 0
 
 
 def main():
     args = sys.argv[1:]
     libro = None
+    base_dir = None
     nums = []
     i = 0
     while i < len(args):
         if args[i] == "--libro" and i + 1 < len(args):
             libro = args[i + 1]
             i += 2
+        elif args[i] == "--base-dir" and i + 1 < len(args):
+            base_dir = args[i + 1]
+            i += 2
         else:
             nums.append(int(args[i]))
             i += 1
     for n in nums:
-        stitch_chapter(n, libro)
+        stitch_chapter(n, libro, base_dir)
 
 
 if __name__ == "__main__":

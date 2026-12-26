@@ -76,6 +76,7 @@ def main():
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--libro", default=None, help="Slug del libro bajo libros/<slug>/")
+    ap.add_argument("--base-dir", default=None, help="Directorio de trabajo aislado (alternativa a --libro)")
     ap.add_argument("--target-words", type=int, default=TARGET_WORDS, help="Palabras objetivo por chunk")
     ap.add_argument("--max-words", type=int, default=MAX_WORDS, help="Umbral para dividir un capítulo")
     ap.add_argument("chapters", nargs="*", type=int, help="Capítulos a evaluar (vacío = todos)")
@@ -83,7 +84,12 @@ def main():
 
     TARGET_WORDS = args.target_words
     MAX_WORDS = args.max_words
-    base = Path("libros") / args.libro if args.libro else Path(".")
+    if args.base_dir:
+        base = Path(args.base_dir)
+    elif args.libro:
+        base = Path("libros") / args.libro
+    else:
+        base = Path(".")
     WORK = base / "work"
 
     if args.chapters:

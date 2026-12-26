@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Traductor PDF a HTML
+GenericName=Traductor de documentos PDF a HTML
+Comment=Traduce libros y documentos PDF a HTML autocontenidos con temas personalizables
+Exec=traductor-pdf-a-html
+Icon=traductor-pdf-a-html
+Categories=Office;
+Terminal=false
+MimeType=application/pdf;
+StartupNotify=true

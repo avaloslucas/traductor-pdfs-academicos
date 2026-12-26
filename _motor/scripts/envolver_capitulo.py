@@ -37,7 +37,7 @@ def ensure_h2_ids(art: str, cnum: int) -> str:
     return re.sub(r"<h2([^>]*)>(.*?)</h2>", repl, art, flags=re.S | re.I)
 
 
-def wrap_chapter(cnum: int, total_caps: int = 32, book_title: str = "", book_slug: str = ""):
+def wrap_chapter(cnum: int, total_caps: int = 32, book_title: str = "", book_slug: str = "", default_theme: str = "light"):
     slug = f"cap_{cnum:02d}"
     art_path = WORK_DIR / slug / "article.html"
     if not art_path.exists():
@@ -79,15 +79,17 @@ def wrap_chapter(cnum: int, total_caps: int = 32, book_title: str = "", book_slu
 
     title_suffix = f" — {book_title}" if book_title else " — Zipes / Braunwald (3.ª ed.)"
     slug_attr = f' data-book-slug="{book_slug}"' if book_slug else ""
+    theme_body_attr = f' data-default-theme="{default_theme}"'
+    html_theme_attr = "" if default_theme == "light" else f' data-theme="{default_theme}"'
     page_html = f"""<!DOCTYPE html>
-<html lang="es">
+<html lang="es"{html_theme_attr}>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Cap. {cnum}: {title}{title_suffix}</title>
   <link rel="stylesheet" href="../assets/css/academico.css">
 </head>
-<body{slug_attr}>
+<body{slug_attr}{theme_body_attr}>
   <div id="progress-bar"></div>
 
   <header class="topbar">
@@ -272,11 +274,18 @@ def main():
     import argparse, json
     ap = argparse.ArgumentParser(description="Envuelve capítulos article.html en páginas HTML autónomas.")
     ap.add_argument("--libro", default=None, help="Slug del libro bajo libros/<slug>/")
+    ap.add_argument("--base-dir", default=None, help="Directorio de trabajo aislado (alternativa a --libro)")
     ap.add_argument("--titulo", default="", help="Título corto del libro para el <title>")
+    ap.add_argument("--tema", default="", help="Tema predeterminado")
     ap.add_argument("chapters", nargs="+", help="Números de capítulo o 'all'")
     parsed = ap.parse_args()
 
-    libro_dir = Path("libros") / parsed.libro if parsed.libro else Path(".")
+    if parsed.base_dir:
+        libro_dir = Path(parsed.base_dir)
+    elif parsed.libro:
+        libro_dir = Path("libros") / parsed.libro
+    else:
+        libro_dir = Path(".")
     WORK_DIR = libro_dir / "work"
     CAP_DIR = libro_dir / "salida_html/capitulos"
 
@@ -285,7 +294,8 @@ def main():
     if meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
     book_title = parsed.titulo or meta.get("titulo", "")
-    book_slug = parsed.libro or meta.get("slug", "")
+    book_slug = parsed.libro or meta.get("slug", "") or libro_dir.name
+    default_theme = parsed.tema or meta.get("tema_defecto", "light")
 
     all_nums = sorted(
         int(m.group(1))
@@ -298,7 +308,7 @@ def main():
     else:
         nums = [int(x) for x in parsed.chapters]
     for n in nums:
-        wrap_chapter(n, total_caps=total_caps, book_title=book_title, book_slug=book_slug)
+        wrap_chapter(n, total_caps=total_caps, book_title=book_title, book_slug=book_slug, default_theme=default_theme)
 
 
 if __name__ == "__main__":

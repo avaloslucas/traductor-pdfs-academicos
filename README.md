@@ -1,13 +1,22 @@
-# Traductor de PDFs Académicos (Estructura y Motor HTML)
+# Traductor de PDFs Académicos — Motor HTML y GUI (v1.2.0)
 
-Plantilla de carpeta y conjunto de scripts en Python + HTML/CSS/JS diseñados para **organizar, extraer, traducir (manualmente o asistido por un agente de IA), validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y autocontenido**.
+Aplicación de escritorio en **Rust (`egui`/`eframe`)** empaquetada como `.AppImage` autocontenida (**Traductor PDF a HTML**) junto con la plantilla de carpeta y el motor Python/HTML/CSS/JS para **organizar, extraer, traducir, validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y 100% offline**.
 
-> **Nota importante:** Este repositorio contiene únicamente la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
+📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.2.0)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
+
+> **Nota importante:** Este repositorio contiene únicamente la aplicación GUI (`traductor-gui/`), la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
+
+## Novedades de la última versión (v1.2.0)
+
+- **Nueva GUI nativa en Rust (`traductor-gui/` — Traductor PDF a HTML v1.2.0):** empaquetada como `.AppImage` autocontenida con Python 3.12 portable (`PyMuPDF`, `Pillow`, `numpy`), protección no destructiva del PDF original, diálogo nativo *Guardar como*, vista previa de portada y ventana de progreso en vivo capítulo por capítulo.
+- **Modo «Automático» (cero configuración):** detecta automáticamente las IAs ya instaladas o con sesión activa en el equipo — CLIs con sesión propia (**Antigravity `agy`**, **Gemini CLI**, **Claude Code**, **Codex CLI**), servidores locales (**Ollama**, **LM Studio**) y variables de entorno API — con banner de estado, conmutador en 1 clic y botón *Reescanear*.
+- **8 temas editoriales con selector desplegable en el HTML final (`_motor/`):** *Claro clínico*, *Sepia estudio*, *Marfil editorial (Lancet)*, *Quirófano verde*, *Alto contraste (WCAG AAA)*, *Oscuro guardia*, *Nord azul* y *Noche OLED*, junto con extracción automática de portada y mejoras en detección de capítulos y validación. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## Estructura de la carpeta
 
 ```text
 traductor-pdfs-academicos/
+├── traductor-gui/             # Aplicación de escritorio en Rust (egui/eframe) + build_appimage.sh
 ├── pdf/                       # 1. Colocá aquí tus archivos .pdf a procesar (ignorado por Git)
 ├── AGENTS.md                  # Reglas de flujo para trabajar con un asistente/agente de IA
 ├── requirements.txt           # Dependencias Python (PyMuPDF, Pillow, numpy)

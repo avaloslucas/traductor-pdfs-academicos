@@ -1,0 +1,23 @@
+[package]
+name = "traductor-pdf-a-html"
+version = "1.2.0"
+edition = "2021"
+description = "GUI autocontenida en Rust para traducir documentos y libros PDF a HTML autocontenidos con temas personalizables"
+
+[dependencies]
+eframe = "0.31"
+rfd = "0.15"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+directories = "6"
+open = "5"
+regex = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

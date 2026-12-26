@@ -854,17 +854,75 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
     return manifest
 
 
+def extract_cover_image(doc: fitz.Document, page_num: int, out_path: Path, dpi: int = 220) -> dict:
+    """Renderiza una página del PDF (por defecto pág. 1) como imagen de portada PNG sobre fondo blanco."""
+    idx = max(0, min(len(doc) - 1, page_num - 1))
+    page = doc[idx]
+    pix = page.get_pixmap(dpi=dpi, alpha=False)
+    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, optimize=True)
+    return {
+        "page": idx + 1,
+        "file": str(out_path),
+        "width_px": img.width,
+        "height_px": img.height,
+    }
+
+
+def detect_chapters(doc: fitz.Document):
+    """Build chapter list from TOC level 1 (numbered first, fallback to all L1 entries, fallback to fixed page chunks)."""
+    toc = doc.get_toc()
+    l1 = [(idx, lvl, t, p) for idx, (lvl, t, p) in enumerate(toc) if lvl == 1]
+    chapters = []
+    for k, (idx, lvl, t, p) in enumerate(l1):
+        m = re.match(r"^(\d+)\s+(.+)$", t)
+        if not m:
+            continue
+        cnum = int(m.group(1))
+        ctitle = m.group(2).strip()
+        p_end = l1[k + 1][3] - 1 if k + 1 < len(l1) else len(doc)
+        next_idx = l1[k + 1][0] if k + 1 < len(l1) else len(toc)
+        sub_toc = toc[idx + 1 : next_idx]
+        chapters.append((cnum, ctitle, p, max(p, p_end), sub_toc))
+
+    if not chapters and l1:
+        skip_re = re.compile(r"^(cover|title page|copyright|contents|preface|contributors|dedication|acknowledgm|index)\b", re.I)
+        cnum = 0
+        for k, (idx, lvl, t, p) in enumerate(l1):
+            clean_t = t.strip()
+            if skip_re.match(clean_t):
+                continue
+            cnum += 1
+            p_end = l1[k + 1][3] - 1 if k + 1 < len(l1) else len(doc)
+            next_idx = l1[k + 1][0] if k + 1 < len(l1) else len(toc)
+            sub_toc = toc[idx + 1 : next_idx]
+            chapters.append((cnum, clean_t, p, max(p, p_end), sub_toc))
+
+    if not chapters:
+        chunk = 25
+        for cnum, p_start in enumerate(range(1, len(doc) + 1, chunk), 1):
+            p_end = min(len(doc), p_start + chunk - 1)
+            chapters.append((cnum, f"Sección {cnum} (p. {p_start}-{p_end})", p_start, p_end, []))
+    return chapters
+
+
 def main():
     global PDF_PATH, OUT_IMG_ROOT, WORK_ROOT, HEADER_Y_MAX, FOOTER_Y_MIN, DPI, SCALE, FIG_CAP_RE, TBL_CAP_RE
     import argparse
     ap = argparse.ArgumentParser(description="Extrae capítulos, texto ordenado, referencias y figuras desde un PDF.")
     ap.add_argument("--libro", default=None, help="Slug del libro bajo libros/<slug>/")
+    ap.add_argument("--base-dir", default=None, help="Directorio de trabajo aislado (alternativa a --libro)")
     ap.add_argument("--pdf", default=None, help="Ruta al PDF (si se omite con --libro, busca en libros/<slug>/original/*.pdf)")
     ap.add_argument("--header-y", type=float, default=HEADER_Y_MAX, help="Límite Y superior del encabezado corrido")
     ap.add_argument("--footer-y", type=float, default=FOOTER_Y_MIN, help="Límite Y inferior del pie de página")
     ap.add_argument("--dpi", type=int, default=DPI, help="Resolución DPI de recorte de figuras")
     ap.add_argument("--fig-re", default=None, help="Regex personalizada para pies de figura")
     ap.add_argument("--tbl-re", default=None, help="Regex personalizada para títulos de tabla")
+    ap.add_argument("--extract-cover", action="store_true", help="Extrae la portada del PDF a salida_html/assets/img/portada.png")
+    ap.add_argument("--cover-page", type=int, default=1, help="Número de página del PDF a usar como portada (1-indexed)")
+    ap.add_argument("--cover-out", default=None, help="Ruta personalizada para guardar la imagen de portada PNG")
+    ap.add_argument("--meta-only", action="store_true", help="Solo imprime metadatos JSON del PDF y opcionalmente renderiza vista previa de portada")
     ap.add_argument("chapters", nargs="*", type=int, help="Capítulos específicos a extraer (vacío = todos)")
     args = ap.parse_args()
 
@@ -877,7 +935,19 @@ def main():
     if args.tbl_re:
         TBL_CAP_RE = re.compile(args.tbl_re, re.I)
 
-    if args.libro:
+    if args.base_dir:
+        libro_dir = Path(args.base_dir)
+        OUT_IMG_ROOT = libro_dir / "salida_html/assets/img"
+        WORK_ROOT = libro_dir / "work"
+        if args.pdf:
+            PDF_PATH = Path(args.pdf)
+        else:
+            pdfs = sorted((libro_dir / "original").glob("*.pdf"))
+            if not pdfs:
+                print(f"ERROR: No se encontró ningún PDF en {libro_dir / 'original'}")
+                sys.exit(1)
+            PDF_PATH = pdfs[0]
+    elif args.libro:
         libro_dir = Path("libros") / args.libro
         OUT_IMG_ROOT = libro_dir / "salida_html/assets/img"
         WORK_ROOT = libro_dir / "work"
@@ -894,41 +964,33 @@ def main():
 
     only_chaps = set(args.chapters) if args.chapters else None
     doc = fitz.open(PDF_PATH)
-    toc = doc.get_toc()
+    chapters = detect_chapters(doc)
 
-    # Build chapter list from TOC level 1 (numbered first, fallback to all L1 entries, fallback to fixed page chunks)
-    l1 = [(idx, lvl, t, p) for idx, (lvl, t, p) in enumerate(toc) if lvl == 1]
-    chapters = []
-    for k, (idx, lvl, t, p) in enumerate(l1):
-        m = re.match(r"^(\d+)\s+(.+)$", t)
-        if not m:
-            continue
-        cnum = int(m.group(1))
-        ctitle = m.group(2).strip()
-        p_end = l1[k + 1][3] - 1 if k + 1 < len(l1) else len(doc)
-        next_idx = l1[k + 1][0] if k + 1 < len(l1) else len(toc)
-        sub_toc = toc[idx + 1 : next_idx]
-        chapters.append((cnum, ctitle, p, p_end, sub_toc))
+    if args.meta_only:
+        cover_info = None
+        if args.cover_out:
+            cover_info = extract_cover_image(doc, args.cover_page, Path(args.cover_out), dpi=min(150, DPI))
+        meta = doc.metadata or {}
+        info = {
+            "pdf_path": str(PDF_PATH),
+            "num_pages": len(doc),
+            "title": (meta.get("title") or "").strip(),
+            "author": (meta.get("author") or "").strip(),
+            "subject": (meta.get("subject") or "").strip(),
+            "num_chapters": len(chapters),
+            "chapters": [
+                {"chapter": cnum, "title": ctitle, "pdf_start": ps, "pdf_end": pe}
+                for cnum, ctitle, ps, pe, _ in chapters
+            ],
+            "cover_preview": cover_info,
+        }
+        print(json.dumps(info, ensure_ascii=False))
+        return
 
-    if not chapters and l1:
-        skip_re = re.compile(r"^(cover|title page|copyright|contents|preface|contributors|dedication|acknowledgm|index)\b", re.I)
-        cnum = 0
-        for k, (idx, lvl, t, p) in enumerate(l1):
-            clean_t = t.strip()
-            if skip_re.match(clean_t):
-                continue
-            cnum += 1
-            p_end = l1[k + 1][3] - 1 if k + 1 < len(l1) else len(doc)
-            next_idx = l1[k + 1][0] if k + 1 < len(l1) else len(toc)
-            sub_toc = toc[idx + 1 : next_idx]
-            chapters.append((cnum, clean_t, p, max(p, p_end), sub_toc))
-
-    if not chapters:
-        print("AVISO: El PDF no tiene TOC utilizable; se divide en bloques de 25 páginas.")
-        chunk = 25
-        for cnum, p_start in enumerate(range(1, len(doc) + 1, chunk), 1):
-            p_end = min(len(doc), p_start + chunk - 1)
-            chapters.append((cnum, f"Sección {cnum} (p. {p_start}-{p_end})", p_start, p_end, []))
+    if args.extract_cover or args.cover_out:
+        cover_target = Path(args.cover_out) if args.cover_out else (OUT_IMG_ROOT / "portada.png")
+        cinfo = extract_cover_image(doc, args.cover_page, cover_target, dpi=DPI)
+        print(f"Portada extraída: p.{cinfo['page']} -> {cinfo['file']} ({cinfo['width_px']}x{cinfo['height_px']}px)")
 
     summary = []
     for cnum, ctitle, p_start, p_end, sub_toc in chapters:
@@ -958,7 +1020,8 @@ def main():
             "num_warnings": len(m["warnings"]),
         })
 
-    if not only_chaps:
+    if not only_chaps or args.base_dir:
+        WORK_ROOT.mkdir(parents=True, exist_ok=True)
         (WORK_ROOT / "libro_manifest.json").write_text(
             json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
         )
