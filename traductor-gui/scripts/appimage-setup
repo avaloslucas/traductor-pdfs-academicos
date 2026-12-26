@@ -44,7 +44,7 @@ Opciones:
 
 Ejemplos:
   appimage-setup --install ./Traductor_PDF_a_HTML-v1.5.0-x86_64.AppImage
-  appimage-setup --update usuario/traductor-pdf-a-html --name "Traductor PDF a HTML"
+  appimage-setup --update avaloslucas/traductor-pdfs-academicos --name "Traductor PDF a HTML"
   appimage-setup --uninstall "Traductor PDF a HTML"
 EOF
 }

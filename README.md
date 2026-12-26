@@ -1,18 +1,16 @@
-# Traductor de PDFs Académicos — Motor HTML y GUI (v1.6.1)
+# Traductor de PDFs Académicos — Motor HTML y GUI (v1.6.2)
 
 Aplicación de escritorio en **Rust (`egui`/`eframe`)** empaquetada como `.AppImage` autocontenida (**Traductor PDF a HTML**) junto con la plantilla de carpeta y el motor Python/HTML/CSS/JS para **organizar, extraer, traducir (o convertir directamente sin IA), validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y 100% offline**.
 
-📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.6.1)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
+📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.6.2)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación GUI (`traductor-gui/`), la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
 
-## Novedades de la última versión (v1.6.1)
+## Novedades de la última versión (v1.6.2)
 
-- **Actualizador GitHub y `appimage-setup` mejorados:**
-  - *Fallback* automático de `/releases/latest` a `/releases?per_page=5` (soporte para *pre-releases*).
-  - Diagnóstico preciso de HTTP 404 (distingue repositorio inexistente/privado frente a falta de releases o `.AppImage` adjunto).
-  - Soporte opcional para variables de entorno `GITHUB_TOKEN` / `GH_TOKEN`.
-  - Mensajes de instalación y actualización 100 % bilingües (**Español / English**). Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Repositorio GitHub corregido por defecto:** la ventana *Acerca de → Instalación y actualizaciones (`appimage-setup`)* ahora apunta a `avaloslucas/traductor-pdfs-academicos` (corrigiendo el valor previo `avaloslucas/traductor-pdf-a-html` que devolvía HTTP 404).
+- **Migración automática de configuración guardada:** cualquier instalación anterior que tuviera guardado `avaloslucas/traductor-pdf-a-html` en `config.json` se corrige automáticamente al iniciar.
+- **Ayuda y ejemplos actualizados:** alineados los mensajes del actualizador y `appimage-setup` con el repositorio público real. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## Estructura de la carpeta
 

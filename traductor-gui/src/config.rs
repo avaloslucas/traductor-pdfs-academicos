@@ -310,7 +310,7 @@ impl Default for AppConfig {
             resume_existing: true,
             ui_zoom: 1.0,
             github_repo: std::env::var("TRADUCTOR_GITHUB_REPO")
-                .unwrap_or_else(|_| "avaloslucas/traductor-pdf-a-html".to_string()),
+                .unwrap_or_else(|_| "avaloslucas/traductor-pdfs-academicos".to_string()),
             last_save_dir: None,
         }
     }
@@ -330,7 +330,11 @@ impl AppConfig {
     pub fn load() -> Self {
         if let Some(path) = Self::config_path() {
             if let Ok(txt) = std::fs::read_to_string(&path) {
-                if let Ok(cfg) = serde_json::from_str::<Self>(&txt) {
+                if let Ok(mut cfg) = serde_json::from_str::<Self>(&txt) {
+                    if cfg.github_repo.trim().eq_ignore_ascii_case("avaloslucas/traductor-pdf-a-html") {
+                        cfg.github_repo = "avaloslucas/traductor-pdfs-academicos".to_string();
+                        cfg.save();
+                    }
                     return cfg;
                 }
             }

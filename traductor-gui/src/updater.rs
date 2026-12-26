@@ -54,8 +54,8 @@ pub fn validate_repo_slug(repo: &str, lang: UiLanguage) -> Result<String, String
     {
         return Err(t(
             lang,
-            "Usa el formato usuario/repositorio (ej. avaloslucas/traductor-pdf-a-html).",
-            "Use the format owner/repository (e.g. avaloslucas/traductor-pdf-a-html).",
+            "Usa el formato usuario/repositorio (ej. avaloslucas/traductor-pdfs-academicos).",
+            "Use the format owner/repository (e.g. avaloslucas/traductor-pdfs-academicos).",
         )
         .to_string());
     }

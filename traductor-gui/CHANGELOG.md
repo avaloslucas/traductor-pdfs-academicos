@@ -1,5 +1,8 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.6.2 — 2026-12-26
+- **Repositorio oficial de actualizaciones corregido**: el campo GitHub predeterminado ahora apunta a `avaloslucas/traductor-pdfs-academicos` (con migración automática al iniciar si el usuario ya tenía guardado `avaloslucas/traductor-pdf-a-html` en `config.json`).
+
 ## v1.6.1 — 2026-12-26
 - **Actualizador GitHub y `appimage-setup` mejorados**:
   - Fallback automático de `/releases/latest` a `/releases?per_page=5` (soporta *pre-releases*).
