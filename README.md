@@ -1,18 +1,18 @@
-# Traductor de PDFs Académicos — Motor HTML y GUI (v1.6.0)
+# Traductor de PDFs Académicos — Motor HTML y GUI (v1.6.1)
 
 Aplicación de escritorio en **Rust (`egui`/`eframe`)** empaquetada como `.AppImage` autocontenida (**Traductor PDF a HTML**) junto con la plantilla de carpeta y el motor Python/HTML/CSS/JS para **organizar, extraer, traducir (o convertir directamente sin IA), validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y 100% offline**.
 
-📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.6.0)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
+📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.6.1)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación GUI (`traductor-gui/`), la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
 
-## Novedades de la última versión (v1.6.0)
+## Novedades de la última versión (v1.6.1)
 
-- **Conversión PDF a HTML sin traducir (selector de 3 modos):**
-  - **Traducir (IA):** traducción completa al español académico con figuras, tablas, destacados *Indispensable* y guías clínicas.
-  - **Solo HTML (sin IA):** nuevo conversor determinista 100 % offline e instantáneo (`_motor/scripts/convertir_directo.py`) que transforma el PDF a HTML único en su idioma original con figuras, tablas, portada, índice, buscador y los 12 temas, sin IA ni cuotas.
-  - **Maquetar IA (sin traducir):** conserva el idioma original del PDF aprovechando la IA para reconstruir tablas complejas, marcar puntos clave y actualizar guías clínicas, con caché de reanudación aislada por modo (`es`, `direct`, `fmt`).
-- **Interfaz bilingüe (Español / English):** nuevo módulo `i18n.rs` con traducción completa de la GUI y selector rápido `ES | EN` en la barra superior persistido en `config.json`. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Actualizador GitHub y `appimage-setup` mejorados:**
+  - *Fallback* automático de `/releases/latest` a `/releases?per_page=5` (soporte para *pre-releases*).
+  - Diagnóstico preciso de HTTP 404 (distingue repositorio inexistente/privado frente a falta de releases o `.AppImage` adjunto).
+  - Soporte opcional para variables de entorno `GITHUB_TOKEN` / `GH_TOKEN`.
+  - Mensajes de instalación y actualización 100 % bilingües (**Español / English**). Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## Estructura de la carpeta
 

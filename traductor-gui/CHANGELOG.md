@@ -1,5 +1,12 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.6.1 — 2026-12-26
+- **Actualizador GitHub y `appimage-setup` mejorados**:
+  - Fallback automático de `/releases/latest` a `/releases?per_page=5` (soporta *pre-releases*).
+  - Diagnóstico preciso de HTTP 404: distingue si el repositorio público aún no existe/es privado frente a un repositorio sin releases publicados o sin `.AppImage` adjunto.
+  - Soporte opcional para token `GITHUB_TOKEN` / `GH_TOKEN` en el entorno.
+  - Mensajes de instalación y actualización 100 % bilingües (**Español / English**).
+
 ## v1.6.0 — 2026-12-26
 - **Conversión PDF a HTML sin traducir (selector de modo)**:
   - **Traducir (IA)**: traducción completa al español académico con figuras, tablas, destacados *Indispensable* y guías clínicas (comportamiento clásico).

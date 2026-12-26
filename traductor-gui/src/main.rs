@@ -1641,7 +1641,7 @@ impl TraductorApp {
             let repo = self.cfg.github_repo.clone();
             let tx = self.ui_tx.clone();
             self.rt.spawn(async move {
-                let res = check_github_release(&repo, APP_VERSION).await;
+                let res = check_github_release(&repo, APP_VERSION, lang).await;
                 let _ = tx.send(AsyncUiMsg::UpdateChecked(res));
             });
         }
@@ -1662,7 +1662,7 @@ impl TraductorApp {
                 self.updater_status = None;
                 let tx = self.ui_tx.clone();
                 self.rt.spawn(async move {
-                    let res = install_appimage_file(&app_path, false).await;
+                    let res = install_appimage_file(&app_path, false, lang).await;
                     let _ = tx.send(AsyncUiMsg::AppImageActionDone(res));
                 });
             } else {
@@ -1684,7 +1684,7 @@ impl TraductorApp {
                 self.updater_status = None;
                 let tx = self.ui_tx.clone();
                 self.rt.spawn(async move {
-                    let res = download_and_install_release(rel).await;
+                    let res = download_and_install_release(rel, lang).await;
                     let _ = tx.send(AsyncUiMsg::AppImageActionDone(res));
                 });
             }

@@ -245,11 +245,21 @@ install_from_github() {
   command -v curl >/dev/null 2>&1 || die "Se requiere 'curl' para descargar desde GitHub."
 
   local api_url="https://api.github.com/repos/${repo}/releases/latest"
+  local list_url="https://api.github.com/repos/${repo}/releases?per_page=5"
   info "Consultando último release en GitHub: $repo ..."
   TMP_DIR="$(mktemp -d)"
   local json_file="$TMP_DIR/release.json"
-  curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: appimage-setup" "$api_url" -o "$json_file" \
-    || die "No se pudo consultar $api_url (verifica que el repositorio y un release público existan)."
+  local -a auth_hdr=()
+  local tok="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  if [[ -n "$tok" ]]; then
+    auth_hdr=(-H "Authorization: Bearer $tok")
+  fi
+
+  if ! curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: appimage-setup" "${auth_hdr[@]}" "$api_url" -o "$json_file" 2>/dev/null; then
+    if ! curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: appimage-setup" "${auth_hdr[@]}" "$list_url" -o "$json_file" 2>/dev/null; then
+      die "No se encontró el repositorio o release público en GitHub para $repo (verifica usuario/repo y que exista un Release con .AppImage)."
+    fi
+  fi
 
   local py_cmd="python3"
   if [[ -n "${TRADUCTOR_PYTHON:-}" && -x "${TRADUCTOR_PYTHON:-}" ]]; then
@@ -259,21 +269,32 @@ install_from_github() {
   local parsed
   parsed="$("$py_cmd" - "$json_file" <<'PY'
 import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-tag = d.get("tag_name", "")
-assets = d.get("assets", [])
-app = next((a for a in assets if a.get("name", "").lower().endswith(".appimage") and "x86_64" in a.get("name", "").lower()), None)
-if not app:
-    app = next((a for a in assets if a.get("name", "").lower().endswith(".appimage")), None)
-if not app:
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+releases = data if isinstance(data, list) else [data]
+chosen = None
+app = None
+for d in releases:
+    if not isinstance(d, dict) or d.get("draft"):
+        continue
+    assets = d.get("assets", [])
+    cand = next((a for a in assets if a.get("name", "").lower().endswith(".appimage") and "x86_64" in a.get("name", "").lower()), None)
+    if not cand:
+        cand = next((a for a in assets if a.get("name", "").lower().endswith(".appimage")), None)
+    if cand:
+        chosen = d
+        app = cand
+        break
+if not chosen or not app:
     sys.exit(2)
+tag = chosen.get("tag_name", "")
+assets = chosen.get("assets", [])
 sha = next((a for a in assets if a.get("name", "") == app["name"] + ".sha256"), None)
 print(tag)
 print(app["name"])
 print(app["browser_download_url"])
 print(sha["browser_download_url"] if sha else "")
 PY
-  )" || die "No se encontró ningún archivo .AppImage en el último release de $repo."
+  )" || die "No se encontró ningún archivo .AppImage en los releases publicados de $repo."
 
   local tag asset_name app_url sha_url
   tag="$(printf '%s\n' "$parsed" | sed -n '1p')"
@@ -283,11 +304,11 @@ PY
 
   local dl_file="$TMP_DIR/$asset_name"
   info "Descargando $asset_name ($tag)..."
-  curl -fSL -H "User-Agent: appimage-setup" "$app_url" -o "$dl_file"
+  curl -fSL -H "User-Agent: appimage-setup" "${auth_hdr[@]}" "$app_url" -o "$dl_file"
 
   if [[ -n "$sha_url" ]] && command -v sha256sum >/dev/null 2>&1; then
     local sha_file="$TMP_DIR/${asset_name}.sha256"
-    if curl -fsSL -H "User-Agent: appimage-setup" "$sha_url" -o "$sha_file"; then
+    if curl -fsSL -H "User-Agent: appimage-setup" "${auth_hdr[@]}" "$sha_url" -o "$sha_file"; then
       info "Verificando integridad SHA-256..."
       (cd "$TMP_DIR" && sha256sum -c "$(basename "$sha_file")") || die "Error de verificación SHA-256 en $asset_name"
     fi
