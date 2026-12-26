@@ -52,17 +52,32 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
                 dirs.push(candidate);
             }
         }
-        // Check nvm active/latest node bin if installed
+        // Check nvm active/latest node bin sorted numerically (v22 > v9)
         let nvm_dir = home.join(".nvm/versions/node");
         if let Ok(entries) = std::fs::read_dir(nvm_dir) {
-            let mut versions: Vec<PathBuf> = entries
+            let mut versions: Vec<((u32, u32, u32), PathBuf)> = entries
                 .flatten()
-                .map(|e| e.path().join("bin"))
-                .filter(|p| p.is_dir())
+                .filter_map(|e| {
+                    let bin = e.path().join("bin");
+                    if !bin.is_dir() {
+                        return None;
+                    }
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let parts: Vec<u32> = name
+                        .trim_start_matches('v')
+                        .split('.')
+                        .filter_map(|s| s.parse::<u32>().ok())
+                        .collect();
+                    let key = (
+                        parts.first().copied().unwrap_or(0),
+                        parts.get(1).copied().unwrap_or(0),
+                        parts.get(2).copied().unwrap_or(0),
+                    );
+                    Some((key, bin))
+                })
                 .collect();
-            versions.sort();
-            versions.reverse();
-            for v in versions {
+            versions.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, v) in versions {
                 if !dirs.contains(&v) {
                     dirs.push(v);
                 }

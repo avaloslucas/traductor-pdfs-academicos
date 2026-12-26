@@ -46,6 +46,46 @@ pub const THEMES: &[ThemeSpec] = &[
         text: [35, 31, 30],
     },
     ThemeSpec {
+        id: "nyt",
+        name: "New York Times",
+        desc: "Prensa editorial clásica con tinta negra y azul NYT",
+        page_bg: [245, 245, 243],
+        surface_bg: [255, 255, 255],
+        sidebar_bg: [18, 18, 18],
+        accent: [50, 104, 145],
+        text: [18, 18, 18],
+    },
+    ThemeSpec {
+        id: "esc",
+        name: "Estilo ESC",
+        desc: "European Society of Cardiology — azul marino y celeste",
+        page_bg: [237, 242, 248],
+        surface_bg: [255, 255, 255],
+        sidebar_bg: [0, 33, 71],
+        accent: [0, 119, 200],
+        text: [19, 34, 56],
+    },
+    ThemeSpec {
+        id: "aha",
+        name: "Estilo AHA",
+        desc: "American Heart Association — rojo cardiovascular",
+        page_bg: [247, 243, 244],
+        surface_bg: [255, 255, 255],
+        sidebar_bg: [28, 18, 21],
+        accent: [193, 14, 33],
+        text: [31, 23, 25],
+    },
+    ThemeSpec {
+        id: "hrs",
+        name: "Estilo HRS",
+        desc: "Heart Rhythm Society — azul petróleo y turquesa",
+        page_bg: [237, 244, 246],
+        surface_bg: [255, 255, 255],
+        sidebar_bg: [7, 30, 48],
+        accent: [0, 131, 143],
+        text: [19, 37, 51],
+    },
+    ThemeSpec {
         id: "sage",
         name: "Quirófano verde",
         desc: "Verde salvia relajante con acento esmeralda",
@@ -149,6 +189,20 @@ impl ProviderKind {
         }
     }
 
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automático",
+            Self::AntigravityCli => "Antigravity (agy)",
+            Self::GeminiCli => "Gemini CLI",
+            Self::ClaudeCli => "Claude Code",
+            Self::CodexCli => "Codex CLI",
+            Self::LmStudio => "LM Studio",
+            Self::Ollama => "Ollama",
+            Self::Gemini => "Gemini API",
+            Self::OpenAiCompatible => "OpenAI-compatible",
+        }
+    }
+
     pub fn is_cli(self) -> bool {
         matches!(
             self,
@@ -181,6 +235,8 @@ pub struct AppConfig {
     pub compression: ImageCompression,
     pub concurrency: usize,
     pub resume_existing: bool,
+    pub ui_zoom: f32,
+    pub github_repo: String,
     pub last_save_dir: Option<PathBuf>,
 }
 
@@ -208,6 +264,9 @@ impl Default for AppConfig {
             compression: ImageCompression::WebpHybrid90,
             concurrency: 3,
             resume_existing: true,
+            ui_zoom: 1.0,
+            github_repo: std::env::var("TRADUCTOR_GITHUB_REPO")
+                .unwrap_or_else(|_| "avaloslucas/traductor-pdf-a-html".to_string()),
             last_save_dir: None,
         }
     }
@@ -225,31 +284,26 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let mut loaded = None;
         if let Some(path) = Self::config_path() {
             if let Ok(txt) = std::fs::read_to_string(&path) {
                 if let Ok(cfg) = serde_json::from_str::<Self>(&txt) {
-                    loaded = Some(cfg);
+                    return cfg;
                 }
             }
         }
         // Migrate settings seamlessly from v1.0.0 if present
-        if loaded.is_none() {
-            if let Some(legacy) = Self::legacy_config_path() {
-                if let Ok(txt) = std::fs::read_to_string(&legacy) {
-                    if let Ok(cfg) = serde_json::from_str::<Self>(&txt) {
-                        cfg.save();
-                        loaded = Some(cfg);
+        if let Some(legacy) = Self::legacy_config_path() {
+            if let Ok(txt) = std::fs::read_to_string(&legacy) {
+                if let Ok(mut cfg) = serde_json::from_str::<Self>(&txt) {
+                    if cfg.provider == ProviderKind::Gemini && cfg.gemini_api_key.trim().is_empty() {
+                        cfg.provider = ProviderKind::Auto;
                     }
+                    cfg.save();
+                    return cfg;
                 }
             }
         }
-        let mut cfg = loaded.unwrap_or_default();
-        // If user previously had default Gemini with no key configured, default to Auto zero-config
-        if cfg.provider == ProviderKind::Gemini && cfg.gemini_api_key.trim().is_empty() {
-            cfg.provider = ProviderKind::Auto;
-        }
-        cfg
+        Self::default()
     }
 
     pub fn save(&self) {
@@ -265,7 +319,15 @@ impl AppConfig {
             to_save.openai_api_key.clear();
         }
         if let Ok(json) = serde_json::to_string_pretty(&to_save) {
-            let _ = std::fs::write(path, json);
+            let tmp_path = path.with_extension("json.tmp");
+            if std::fs::write(&tmp_path, json).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp_path, &path);
+            }
         }
     }
 }

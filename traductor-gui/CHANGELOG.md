@@ -1,5 +1,42 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.5.0 — 2026-12-26
+- **4 nuevos temas editoriales (12 temas en total)**:
+  - **New York Times (`nyt`)**: estética de prensa clásica con papel blanco/crema, filetes tipográficos en tinta negra `#121212` y azul editorial `#326891`.
+  - **Estilo ESC (`esc`)**: paleta oficial European Society of Cardiology (azul marino `#003366`, azul celeste `#0077c8` y acento dorado).
+  - **Estilo AHA (`aha`)**: paleta oficial American Heart Association (rojo cardiovascular `#c10e21` y sidebar carbón cálido).
+  - **Estilo HRS (`hrs`)**: paleta oficial Heart Rhythm Society (azul petróleo `#0b3959` y turquesa electrofisiología `#00838f`).
+  - Grilla visual 4×3 actualizada en la GUI y menú desplegable de 12 temas en el HTML final.
+- **Ventana «Acerca de»**: información de versión y autoría (**Avalos Lucas Serafín** · `avaloslucas@gmail.com`) con botones para copiar o escribir al correo.
+- **Instalación y actualizaciones con `appimage-setup` desde GitHub**:
+  - Script `traductor-gui/scripts/appimage-setup` (también embebido en `usr/bin/appimage-setup` dentro de la `.AppImage`) con soporte `--install`, `--install-github <usuario/repo>`, `--update <usuario/repo>`, `--list` y `--uninstall`, verificación SHA-256 y limpieza de versiones `.AppImage` anteriores en `~/AppImages/`.
+  - Nuevo módulo `updater.rs` integrado en **Acerca de**: permite instalar la `.AppImage` actual en el menú del sistema, comprobar el último release en GitHub Releases y descargar/actualizar en 1 clic.
+
+## v1.4.0 — 2026-12-26
+- **Rediseño minimalista UI/UX (`ui_kit.rs` + `main.rs`)**:
+  - Nueva estética limpia estilo macOS/Linear (superficies elevadas, menos texto, cero bloat, sin perder ninguna función).
+  - Dropzone interactiva para PDF, control segmentado para portada (`Imagen | Editorial | Ninguna`), grilla compacta 4×2 de mini-previsualizaciones para los 8 temas (descripciones en tooltip), tira de estado de IA de 1 línea y secciones colapsables con resumen en vivo (*Metadatos editoriales* y *Avanzado*).
+  - Eliminación del cuadro de registro vacío en pantalla principal (el log virtualizado con botón *Copiar* vive en la ventana de progreso).
+  - Indicadores vectoriales dibujados con `egui::Painter` (puntos de estado, checkmarks, barras delgadas) reemplazando `[OK]`/`[X]`.
+- **Correcciones de bugs (auditoría QA)**:
+  - **Cancelación inmediata y cero procesos huérfanos**: `CancelSignal` (`AtomicBool` + `Notify`), `JoinSet` con aborto inmediato y `.kill_on_drop(true)` en todos los subprocesos (`agy`, `gemini`, `claude`, `codex` y scripts Python).
+  - **Soporte completo para PDFs A4**: límite inferior dinámico por altura de página en `extraer_libro.py` (evita recortar el 11 % inferior en páginas A4) y mejora de orden de lectura en PDFs monocolumna.
+  - **Chunking y límite de argumentos**: corrección de la fusión de colas en `dividir_fuente.py`, recorte proporcional de guías y guarda de 122 KB para `agy --print=`.
+  - **Sin contaminación al reanudar**: `envolver_capitulo.py` y `ensamblar_indice.py --capitulos` empaquetan únicamente los capítulos del trabajo actual; `dividir_fuente.py` limpia chunks obsoletos; `unir_partes.py --solo-unir` propaga errores.
+  - **Seguridad y persistencia**: clave de Gemini enviada en cabecera `x-goog-api-key` (nunca en URL/logs); `config.json` guardado atómicamente con permisos `0600` y al salir (`on_exit`); extensión `.html` preservada en títulos con puntos; `inspect_seq` evita sobrescribir el título al cambiar página de portada; hash FNV-1a estable para caché.
+  - **Lector HTML (`app.js`, `academico.css`, `empaquetar_unico.py`)**: `localStorage` protegido con `try/catch`, restauración de subrayados multilínea corregida, tooltip de abreviaturas solo con coincidencia exacta (ya no salta en *"la"*, *"mi"*, *"va"*), composición sobre blanco de PNGs con transparencia, lightbox en la portada y variables completas en tema Sepia.
+
+## v1.3.1 — 2026-12-26
+- **Modo texto puro sin herramientas para CLIs agénticas (`agy`, `claude`, `codex`, `gemini`)**:
+  - Se refuerzan los prompts de guías y traducción para prohibir la invocación de comandos de terminal, lectura/escritura de archivos o subagentes en modo headless (`--print`), evitando el error `a tool required the "command" permission that headless mode cannot prompt for`.
+  - Se ejecuta cada CLI en un directorio temporal vacío y se limita la concurrencia CLI a un máximo de 2 turnos simultáneos para mayor estabilidad.
+  - Si la etapa opcional de guías clínicas falla tras reintentar, registra el aviso y continúa traduciendo los capítulos sin abortar el trabajo.
+
+## v1.3.0 — 2026-12-26
+- **Corrección de Antigravity CLI (`agy`)**: se pasa el prompt adjunto en `--print=<prompt>` y `--output-format text --disable-slash-commands` antes de `--print`, resolviendo el error de argumento en modo automático y en *Probar conexión*. Fragmentación ajustada a 6.000–9.000 palabras por bloque para mayor fidelidad y compatibilidad con límites de argumentos.
+- **Zoom / tamaño de texto en la interfaz**: soporte para aumentar/disminuir/restablecer el tamaño de la interfaz con **`Ctrl +`** (o `Ctrl =`), **`Ctrl -`**, **`Ctrl 0`**, **`Ctrl` + rueda del ratón** y botones rápidos **`A-` / `100%` / `A+`** en la barra superior (preferencia persistente entre sesiones).
+- **Limpieza visual de glifos**: se reemplazaron iconos Unicode no soportados por la fuente predeterminada (que aparecían como cuadros `□`) por indicadores limpios y legibles.
+
 ## v1.2.0 — 2026-12-26
 - **Modo «Automático» (cero configuración)**: al abrir la app, detecta automáticamente las herramientas de IA ya instaladas o con sesión iniciada en el equipo para que el usuario solo tenga que colocar el PDF y traducir:
   - **CLIs con sesión propia (sin API Key)**: **Antigravity (`agy`)**, **Gemini CLI (`gemini`)**, **Claude Code (`claude`)** y **Codex CLI (`codex`)**, enviando los capítulos por entrada estándar (`stdin`) y limpiando variables del entorno Python embebido.

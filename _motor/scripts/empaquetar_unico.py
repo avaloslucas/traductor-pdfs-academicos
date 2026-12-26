@@ -21,7 +21,14 @@ from PIL import Image
 
 def encode_image(path: Path, use_webp: bool, quality: int, lossless: bool = False, hybrid: bool = False) -> str:
     if use_webp:
-        im = Image.open(path).convert("RGB")
+        with Image.open(path) as src_im:
+            if src_im.mode in ("RGBA", "LA") or (src_im.mode == "P" and "transparency" in src_im.info):
+                rgba = src_im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                im = bg
+            else:
+                im = src_im.convert("RGB")
         if lossless:
             buf = io.BytesIO()
             im.save(buf, format="WEBP", lossless=True, method=4)
@@ -59,34 +66,15 @@ def main():
     base_dir = src.parent
     html = src.read_text(encoding="utf-8")
 
-    # Inline CSS <link rel="stylesheet" href="...">
-    def inline_css(m):
-        css_path = base_dir / m.group(1)
-        if not css_path.exists():
-            return m.group(0)
-        css = css_path.read_text(encoding="utf-8")
-        return f"<style>\n{css}\n</style>"
-
-    html = re.sub(r'<link\b[^>]*rel="stylesheet"[^>]*href="([^"]+)"[^>]*/?>', inline_css, html, flags=re.I)
-
-    # Inline JS <script src="..."></script>
-    def inline_js(m):
-        js_path = base_dir / m.group(1)
-        if not js_path.exists():
-            return m.group(0)
-        js = js_path.read_text(encoding="utf-8").replace("</script>", "<\\/script>")
-        return f"<script>\n{js}\n</script>"
-
-    html = re.sub(r'<script\b[^>]*src="([^"]+)"[^>]*></script>', inline_js, html, flags=re.I)
-
-    # Inline images src="assets/img/..."
+    # Inline images BEFORE inlining JS/CSS so regex never matches inside scripts
     embedded = 0
     missing = 0
     cache = {}
 
     def inline_img(m):
         nonlocal embedded, missing
-        rel = m.group(1)
+        quote = m.group(1)
+        rel = m.group(2)
         if rel.startswith("data:") or rel.startswith("http"):
             return m.group(0)
         img_path = base_dir / rel
@@ -96,9 +84,29 @@ def main():
         if rel not in cache:
             cache[rel] = encode_image(img_path, args.webp, args.quality, lossless=args.lossless, hybrid=args.hybrid)
         embedded += 1
-        return f'src="{cache[rel]}"'
+        return f'src={quote}{cache[rel]}{quote}'
 
-    html = re.sub(r'src="([^"]+\.(?:png|jpg|jpeg|webp|gif))"', inline_img, html, flags=re.I)
+    html = re.sub(r'src=(["\'])([^"\']+\.(?:png|jpg|jpeg|webp|gif))\1', inline_img, html, flags=re.I)
+
+    # Inline CSS <link rel="stylesheet" href="...">
+    def inline_css(m):
+        css_path = base_dir / m.group(1)
+        if not css_path.exists():
+            return m.group(0)
+        css = re.sub(r"</(style)", r"<\/\1", css_path.read_text(encoding="utf-8"), flags=re.I)
+        return f"<style>\n{css}\n</style>"
+
+    html = re.sub(r'<link\b[^>]*rel="stylesheet"[^>]*href="([^"]+)"[^>]*/?>', inline_css, html, flags=re.I)
+
+    # Inline JS <script src="..."></script>
+    def inline_js(m):
+        js_path = base_dir / m.group(1)
+        if not js_path.exists():
+            return m.group(0)
+        js = re.sub(r"</(script)", r"<\/\1", js_path.read_text(encoding="utf-8"), flags=re.I)
+        return f"<script>\n{js}\n</script>"
+
+    html = re.sub(r'<script\b[^>]*src="([^"]+)"[^>]*></script>', inline_js, html, flags=re.I)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

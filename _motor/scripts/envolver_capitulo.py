@@ -38,6 +38,7 @@ def ensure_h2_ids(art: str, cnum: int) -> str:
 
 
 def wrap_chapter(cnum: int, total_caps: int = 32, book_title: str = "", book_slug: str = "", default_theme: str = "light"):
+    from html import escape
     slug = f"cap_{cnum:02d}"
     art_path = WORK_DIR / slug / "article.html"
     if not art_path.exists():
@@ -47,6 +48,11 @@ def wrap_chapter(cnum: int, total_caps: int = 32, book_title: str = "", book_slu
     art = art_path.read_text(encoding="utf-8").strip()
     if "<article" not in art[:200].lower():
         art = f'<article class="articulo-medico" id="cap-{cnum:02d}">\n{art}\n</article>'
+    else:
+        if f'id="cap-{cnum:02d}"' not in art[:250]:
+            art = re.sub(r"<article\b", f'<article id="cap-{cnum:02d}"', art, count=1, flags=re.I)
+        if "</article>" not in art.lower():
+            art = art + "\n</article>"
     art = ensure_h2_ids(art, cnum)
 
     # Ensure every content image is lazy-loaded and async-decoded
@@ -61,10 +67,11 @@ def wrap_chapter(cnum: int, total_caps: int = 32, book_title: str = "", book_slu
 
     h1m = re.search(r"<h1[^>]*>(.*?)</h1>", art, re.S | re.I)
     title = strip_tags(h1m.group(1)) if h1m else f"Capítulo {cnum}"
+    title_esc = escape(title)
 
     toc_items = []
     for m in re.finditer(r'<h2\b[^>]*id="([^"]+)"[^>]*>(.*?)</h2>', art, re.S | re.I):
-        toc_items.append(f'<li><a href="#{m.group(1)}">{strip_tags(m.group(2))}</a></li>')
+        toc_items.append(f'<li><a href="#{escape(m.group(1))}">{escape(strip_tags(m.group(2)))}</a></li>')
 
     prev_link = (
         f'<a class="prev" href="cap_{cnum-1:02d}.html">← Capítulo {cnum-1}</a>'
@@ -77,16 +84,16 @@ def wrap_chapter(cnum: int, total_caps: int = 32, book_title: str = "", book_slu
         else '<a class="next" href="../index.html">Índice Maestro →</a>'
     )
 
-    title_suffix = f" — {book_title}" if book_title else " — Zipes / Braunwald (3.ª ed.)"
-    slug_attr = f' data-book-slug="{book_slug}"' if book_slug else ""
-    theme_body_attr = f' data-default-theme="{default_theme}"'
-    html_theme_attr = "" if default_theme == "light" else f' data-theme="{default_theme}"'
+    title_suffix = f" — {escape(book_title)}" if book_title else ""
+    slug_attr = f' data-book-slug="{escape(book_slug)}"' if book_slug else ""
+    theme_body_attr = f' data-default-theme="{escape(default_theme)}"'
+    html_theme_attr = "" if default_theme == "light" else f' data-theme="{escape(default_theme)}"'
     page_html = f"""<!DOCTYPE html>
 <html lang="es"{html_theme_attr}>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Cap. {cnum}: {title}{title_suffix}</title>
+  <title>Cap. {cnum}: {title_esc}{title_suffix}</title>
   <link rel="stylesheet" href="../assets/css/academico.css">
 </head>
 <body{slug_attr}{theme_body_attr}>
@@ -103,7 +110,7 @@ def wrap_chapter(cnum: int, total_caps: int = 32, book_title: str = "", book_slu
         </span>
         <span class="brand-text">
           <span class="brand-title">← Índice Maestro · Cap. {cnum}</span>
-          <span class="brand-crumb">{title}</span>
+          <span class="brand-crumb">{title_esc}</span>
         </span>
       </a>
     </div>
@@ -254,7 +261,7 @@ def inject_references(art: str, raw_refs: str, cnum: int) -> str:
             if body:
                 items.append(f'<li value="{num}">{escape(body)}</li>')
     else:
-        for p in re.split(r"\n\n+", raw_refs):
+        for p in re.split(r"\n\n+", text):
             p = re.sub(r"\s+", " ", p).strip()
             if p and p.upper() != "REFERENCES":
                 items.append(f"<li>{escape(p)}</li>")

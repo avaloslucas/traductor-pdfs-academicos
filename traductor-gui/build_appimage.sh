@@ -138,6 +138,11 @@ mkdir -p \
 cp "$BIN_PATH" "$APPDIR/usr/bin/${APP_SLUG}"
 chmod +x "$APPDIR/usr/bin/${APP_SLUG}"
 
+if [[ -f "$GUI_DIR/scripts/appimage-setup" ]]; then
+  cp "$GUI_DIR/scripts/appimage-setup" "$APPDIR/usr/bin/appimage-setup"
+  chmod +x "$APPDIR/usr/bin/appimage-setup"
+fi
+
 cp "$ROOT_DIR/_motor/scripts/"*.py "$APPDIR/usr/share/${APP_SLUG}/scripts/"
 cp "$ROOT_DIR/_motor/plantilla/academico.css" "$APPDIR/usr/share/${APP_SLUG}/plantilla/"
 cp "$ROOT_DIR/_motor/plantilla/app.js" "$APPDIR/usr/share/${APP_SLUG}/plantilla/"

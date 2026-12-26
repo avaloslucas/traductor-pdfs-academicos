@@ -1,16 +1,17 @@
-# Traductor de PDFs Académicos — Motor HTML y GUI (v1.2.0)
+# Traductor de PDFs Académicos — Motor HTML y GUI (v1.5.0)
 
 Aplicación de escritorio en **Rust (`egui`/`eframe`)** empaquetada como `.AppImage` autocontenida (**Traductor PDF a HTML**) junto con la plantilla de carpeta y el motor Python/HTML/CSS/JS para **organizar, extraer, traducir, validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y 100% offline**.
 
-📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.2.0)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
+📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.5.0)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación GUI (`traductor-gui/`), la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
 
-## Novedades de la última versión (v1.2.0)
+## Novedades de la última versión (v1.5.0)
 
-- **Nueva GUI nativa en Rust (`traductor-gui/` — Traductor PDF a HTML v1.2.0):** empaquetada como `.AppImage` autocontenida con Python 3.12 portable (`PyMuPDF`, `Pillow`, `numpy`), protección no destructiva del PDF original, diálogo nativo *Guardar como*, vista previa de portada y ventana de progreso en vivo capítulo por capítulo.
-- **Modo «Automático» (cero configuración):** detecta automáticamente las IAs ya instaladas o con sesión activa en el equipo — CLIs con sesión propia (**Antigravity `agy`**, **Gemini CLI**, **Claude Code**, **Codex CLI**), servidores locales (**Ollama**, **LM Studio**) y variables de entorno API — con banner de estado, conmutador en 1 clic y botón *Reescanear*.
-- **8 temas editoriales con selector desplegable en el HTML final (`_motor/`):** *Claro clínico*, *Sepia estudio*, *Marfil editorial (Lancet)*, *Quirófano verde*, *Alto contraste (WCAG AAA)*, *Oscuro guardia*, *Nord azul* y *Noche OLED*, junto con extracción automática de portada y mejoras en detección de capítulos y validación. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **12 temas editoriales (4 nuevos en `v1.5.0`):** incorporados **New York Times (`nyt`)**, **Estilo ESC (`esc`)**, **Estilo AHA (`aha`)** y **Estilo HRS (`hrs`)** con grilla visual 4×3 en la GUI y menú desplegable de 12 temas en el HTML final.
+- **Instalación y auto-actualizador desde GitHub (`appimage-setup` + `updater.rs`):** script `appimage-setup` embebido en el `.AppImage` y nueva ventana **Acerca de** para instalar en el menú del sistema, buscar nuevos releases en GitHub y actualizar en 1 clic con verificación **SHA-256**.
+- **Rediseño minimalista UI/UX (`v1.4.0`) y Zoom (`v1.3.0`):** estética limpia estilo macOS/Linear con *dropzone* interactiva, selector segmentado de portada, secciones colapsables, zoom persistente (`Ctrl +` / `Ctrl -` / `Ctrl 0`) e indicadores vectoriales.
+- **Motor y CLIs agénticas más robustos (`v1.3.x–v1.4.0`):** modo texto puro sin herramientas para `agy`/`claude`/`codex`/`gemini`, cancelación inmediata sin procesos huérfanos, soporte completo para páginas A4, clave de Gemini en cabecera `x-goog-api-key`, `config.json` atómico (`0600`) y mejoras en el lector HTML (`app.js` / `academico.css`). Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## Estructura de la carpeta
 

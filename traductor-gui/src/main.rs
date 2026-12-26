@@ -3,41 +3,58 @@ mod detect;
 mod llm;
 mod pipeline;
 mod runtime;
+mod ui_kit;
+mod updater;
 
 use crate::config::{AppConfig, CoverMode, ImageCompression, ProviderKind, THEMES};
 use crate::detect::{detect_installed_ai, quick_detect_summary, DetectedBackend, DetectionReport};
-use crate::llm::LlmClient;
+use crate::llm::{CancelSignal, LlmClient};
 use crate::pipeline::{
     inspect_pdf, run_pipeline, JobRequest, PdfInspectInfo, PhaseId, PhaseStatus, PipelineEvent,
     PipelineResult, UnitProgressInfo, UnitStatus,
 };
 use crate::runtime::RuntimePaths;
-use eframe::egui::{self, Color32, ColorImage, CornerRadius, RichText, Stroke, TextureHandle, Vec2};
+use crate::updater::{
+    check_github_release, current_appimage_path, download_and_install_release,
+    install_appimage_file, ReleaseInfo,
+};
+use eframe::egui::{self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_AUTHOR: &str = "Avalos Lucas Serafín";
+const APP_EMAIL: &str = "avaloslucas@gmail.com";
+const MAX_LOGS: usize = 2000;
 
 enum AsyncUiMsg {
-    Inspected(Result<PdfInspectInfo, String>),
+    Inspected {
+        seq: u64,
+        apply_metadata: bool,
+        res: Result<PdfInspectInfo, String>,
+    },
     ConnectionTested(Result<String, String>),
     OllamaModels(Result<Vec<String>, String>),
     LmStudioModels(Result<Vec<String>, String>),
     AiDetected(DetectionReport),
+    UpdateChecked(Result<ReleaseInfo, String>),
+    AppImageActionDone(Result<String, String>),
 }
 
 struct TraductorApp {
     rt: tokio::runtime::Runtime,
     paths: Result<RuntimePaths, String>,
     cfg: AppConfig,
+    cfg_dirty_since: Option<Instant>,
+    scroll_zoom_accum: f32,
 
     // PDF & book metadata
     pdf_path: Option<PathBuf>,
     pdf_info: Option<PdfInspectInfo>,
     inspecting: bool,
+    inspect_seq: u64,
     inspect_error: Option<String>,
     book_title: String,
     book_subtitle: String,
@@ -45,7 +62,9 @@ struct TraductorApp {
 
     // Cover options
     cover_page: u32,
+    last_inspected_cover_page: u32,
     custom_cover_path: Option<PathBuf>,
+    cover_error: Option<String>,
     cover_texture: Option<TextureHandle>,
     cover_texture_source: Option<PathBuf>,
 
@@ -53,7 +72,6 @@ struct TraductorApp {
     custom_guidelines_path: Option<PathBuf>,
     chapter_range_expr: String,
     show_api_key: bool,
-    show_advanced: bool,
     ollama_models: Vec<String>,
     lmstudio_models: Vec<String>,
     detection: DetectionReport,
@@ -64,9 +82,10 @@ struct TraductorApp {
 
     // Running pipeline state & progress window
     running: bool,
+    cancelling: bool,
     show_progress_window: bool,
     has_progress_session: bool,
-    cancel_flag: Arc<AtomicBool>,
+    cancel_signal: CancelSignal,
     progress: f32,
     stage_title: String,
     started_at: Option<Instant>,
@@ -75,7 +94,7 @@ struct TraductorApp {
     phase_states: [PhaseStatus; 6],
     unit_progress: Vec<UnitProgressInfo>,
     error_message: Option<String>,
-    logs: Vec<String>,
+    logs: VecDeque<String>,
     pipeline_rx: Option<mpsc::UnboundedReceiver<PipelineEvent>>,
     ui_rx: mpsc::UnboundedReceiver<AsyncUiMsg>,
     ui_tx: mpsc::UnboundedSender<AsyncUiMsg>,
@@ -84,15 +103,26 @@ struct TraductorApp {
     ready_result: Option<PipelineResult>,
     saved_html_path: Option<PathBuf>,
     save_feedback: Option<(bool, String)>,
+
+    // About & AppImage updater
+    show_about_window: bool,
+    checking_update: bool,
+    updating_app: bool,
+    latest_release: Option<ReleaseInfo>,
+    updater_status: Option<(bool, String)>,
 }
 
 impl TraductorApp {
-    fn new(_cc: &eframe::CreationContext<'_>, initial_pdf: Option<PathBuf>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, initial_pdf: Option<PathBuf>) -> Self {
+        ui_kit::apply_modern_theme(&cc.egui_ctx);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .expect("No se pudo iniciar Tokio");
-        let cfg = AppConfig::load();
+        let mut cfg = AppConfig::load();
+        cfg.ui_zoom = cfg.ui_zoom.clamp(0.7, 2.0);
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        cc.egui_ctx.set_zoom_factor(cfg.ui_zoom);
         let paths = RuntimePaths::discover();
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
 
@@ -100,21 +130,25 @@ impl TraductorApp {
             rt,
             paths,
             cfg,
+            cfg_dirty_since: None,
+            scroll_zoom_accum: 0.0,
             pdf_path: None,
             pdf_info: None,
             inspecting: false,
+            inspect_seq: 0,
             inspect_error: None,
             book_title: String::new(),
             book_subtitle: String::new(),
             book_kicker: "Edición Académica en Español".to_string(),
             cover_page: 1,
+            last_inspected_cover_page: 1,
             custom_cover_path: None,
+            cover_error: None,
             cover_texture: None,
             cover_texture_source: None,
             custom_guidelines_path: None,
             chapter_range_expr: String::new(),
             show_api_key: false,
-            show_advanced: false,
             ollama_models: Vec::new(),
             lmstudio_models: Vec::new(),
             detection: DetectionReport::default(),
@@ -123,32 +157,58 @@ impl TraductorApp {
             connection_status: None,
             testing_connection: false,
             running: false,
+            cancelling: false,
             show_progress_window: false,
             has_progress_session: false,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_signal: CancelSignal::new(),
             progress: 0.0,
-            stage_title: "Listo para traducir un PDF".to_string(),
+            stage_title: String::new(),
             started_at: None,
             finished_elapsed: None,
             translate_started_at: None,
             phase_states: [PhaseStatus::Pending; 6],
             unit_progress: Vec::new(),
             error_message: None,
-            logs: Vec::new(),
+            logs: VecDeque::new(),
             pipeline_rx: None,
             ui_rx,
             ui_tx,
             ready_result: None,
             saved_html_path: None,
             save_feedback: None,
+            show_about_window: false,
+            checking_update: false,
+            updating_app: false,
+            latest_release: None,
+            updater_status: None,
         };
         if let Some(p) = initial_pdf {
-            if p.exists() {
+            if p.is_file() {
                 app.select_pdf(p);
             }
         }
         app.trigger_ai_detection();
         app
+    }
+
+    fn push_log(&mut self, line: String) {
+        if self.logs.len() >= MAX_LOGS {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(line);
+    }
+
+    fn mark_cfg_dirty(&mut self) {
+        self.cfg_dirty_since = Some(Instant::now());
+    }
+
+    fn flush_cfg_if_due(&mut self) {
+        if let Some(since) = self.cfg_dirty_since {
+            if since.elapsed() >= Duration::from_millis(600) {
+                self.cfg.save();
+                self.cfg_dirty_since = None;
+            }
+        }
     }
 
     fn trigger_ai_detection(&mut self) {
@@ -178,21 +238,24 @@ impl TraductorApp {
         self.pdf_path = Some(path.clone());
         self.pdf_info = None;
         self.inspect_error = None;
+        self.cover_error = None;
         self.ready_result = None;
         self.saved_html_path = None;
         self.save_feedback = None;
         self.cover_page = 1;
+        self.last_inspected_cover_page = 1;
         self.custom_cover_path = None;
         self.cover_texture = None;
         self.cover_texture_source = None;
+        self.book_subtitle.clear();
 
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             self.book_title = stem.replace('_', " ");
         }
-        self.trigger_inspect();
+        self.trigger_inspect(true);
     }
 
-    fn trigger_inspect(&mut self) {
+    fn trigger_inspect(&mut self, apply_metadata: bool) {
         let Some(pdf) = self.pdf_path.clone() else {
             return;
         };
@@ -200,28 +263,38 @@ impl TraductorApp {
             return;
         };
         let page = self.cover_page.max(1);
+        self.last_inspected_cover_page = page;
+        self.inspect_seq = self.inspect_seq.wrapping_add(1);
+        let seq = self.inspect_seq;
         let tx = self.ui_tx.clone();
         self.inspecting = true;
         self.inspect_error = None;
         self.rt.spawn(async move {
             let res = inspect_pdf(&paths, &pdf, page).await;
-            let _ = tx.send(AsyncUiMsg::Inspected(res));
+            let _ = tx.send(AsyncUiMsg::Inspected {
+                seq,
+                apply_metadata,
+                res,
+            });
         });
     }
 
-    fn load_preview_texture(&mut self, ctx: &egui::Context, img_path: &Path) {
-        if self.cover_texture_source.as_deref() == Some(img_path) && self.cover_texture.is_some() {
-            return;
+    fn load_preview_texture(&mut self, ctx: &egui::Context, img_path: &Path, force: bool) -> Result<(), String> {
+        if !force
+            && self.cover_texture_source.as_deref() == Some(img_path)
+            && self.cover_texture.is_some()
+        {
+            return Ok(());
         }
-        if let Ok(dyn_img) = image::open(img_path) {
-            let thumb = dyn_img.thumbnail(280, 380).to_rgba8();
-            let size = [thumb.width() as usize, thumb.height() as usize];
-            let pixels = thumb.into_raw();
-            let color_image = ColorImage::from_rgba_unmultiplied(size, &pixels);
-            let tex = ctx.load_texture("cover_preview", color_image, egui::TextureOptions::LINEAR);
-            self.cover_texture = Some(tex);
-            self.cover_texture_source = Some(img_path.to_path_buf());
-        }
+        let dyn_img = image::open(img_path)
+            .map_err(|e| format!("Imagen de portada inválida: {e}"))?;
+        let thumb = dyn_img.thumbnail(240, 320).to_rgba8();
+        let size = [thumb.width() as usize, thumb.height() as usize];
+        let color_image = ColorImage::from_rgba_unmultiplied(size, &thumb.into_raw());
+        let tex = ctx.load_texture("cover_preview", color_image, egui::TextureOptions::LINEAR);
+        self.cover_texture = Some(tex);
+        self.cover_texture_source = Some(img_path.to_path_buf());
+        Ok(())
     }
 
     fn prompt_save_html(&mut self) {
@@ -229,17 +302,25 @@ impl TraductorApp {
             return;
         };
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Guardar HTML traducido en tu colección")
+            .set_title("Guardar HTML en tu colección")
             .set_file_name(&res.suggested_filename)
-            .add_filter("Libro HTML autocontenido", &["html", "htm"]);
+            .add_filter("Libro HTML", &["html", "htm"]);
         if let Some(dir) = &self.cfg.last_save_dir {
-            if dir.exists() {
+            if dir.is_dir() {
                 dialog = dialog.set_directory(dir);
             }
         }
         if let Some(mut dest) = dialog.save_file() {
-            if dest.extension().is_none() {
-                dest.set_extension("html");
+            // Preserve dots in book titles (e.g. "3.ª ed.") while guaranteeing .html suffix
+            let has_html_ext = dest
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+                .unwrap_or(false);
+            if !has_html_ext {
+                let mut os = dest.into_os_string();
+                os.push(".html");
+                dest = PathBuf::from(os);
             }
             match std::fs::copy(&res.temp_html_path, &dest) {
                 Ok(_) => {
@@ -248,24 +329,17 @@ impl TraductorApp {
                         self.cfg.save();
                     }
                     self.saved_html_path = Some(dest.clone());
-                    self.save_feedback = Some((
-                        true,
-                        format!(
-                            "Guardado en: {} (el PDF original permanece intacto)",
-                            dest.display()
-                        ),
-                    ));
-                    self.logs.push(format!("HTML guardado en: {}", dest.display()));
+                    self.save_feedback = Some((true, format!("Guardado en {}", dest.display())));
+                    self.push_log(format!("HTML guardado en: {}", dest.display()));
                 }
                 Err(e) => {
-                    self.save_feedback = Some((false, format!("Error al guardar HTML: {e}")));
+                    self.save_feedback = Some((false, format!("Error al guardar: {e}")));
                 }
             }
         } else {
             self.save_feedback = Some((
                 false,
-                "Guardado cancelado. Puedes pulsar «Guardar HTML en...» cuando quieras."
-                    .to_string(),
+                "Guardado cancelado. Usa «Guardar HTML...» cuando quieras.".to_string(),
             ));
         }
     }
@@ -278,16 +352,18 @@ impl TraductorApp {
             return;
         };
         self.cfg.save();
+        self.cfg_dirty_since = None;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel_flag = cancel.clone();
+        let cancel = CancelSignal::new();
+        self.cancel_signal = cancel.clone();
         self.pipeline_rx = Some(rx);
         self.running = true;
+        self.cancelling = false;
         self.show_progress_window = true;
         self.has_progress_session = true;
         self.progress = 0.02;
-        self.stage_title = "Iniciando flujo de traducción...".to_string();
+        self.stage_title = "Iniciando...".to_string();
         self.started_at = Some(Instant::now());
         self.finished_elapsed = None;
         self.translate_started_at = None;
@@ -335,27 +411,47 @@ impl TraductorApp {
         });
     }
 
+    fn request_cancel(&mut self) {
+        if self.running && !self.cancelling {
+            self.cancelling = true;
+            self.stage_title = "Cancelando...".to_string();
+            self.cancel_signal.cancel();
+        }
+    }
+
     fn poll_async(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.ui_rx.try_recv() {
             match msg {
-                AsyncUiMsg::Inspected(Ok(info)) => {
+                AsyncUiMsg::Inspected {
+                    seq,
+                    apply_metadata,
+                    res,
+                } => {
+                    if seq != self.inspect_seq {
+                        continue;
+                    }
                     self.inspecting = false;
-                    if !info.title.trim().is_empty() {
-                        self.book_title = info.title.clone();
-                    }
-                    if !info.author.trim().is_empty() && self.book_subtitle.trim().is_empty() {
-                        self.book_subtitle = info.author.clone();
-                    }
-                    if self.custom_cover_path.is_none() {
-                        if let Some(cp) = &info.cover_preview {
-                            self.load_preview_texture(ctx, Path::new(&cp.file));
+                    match res {
+                        Ok(info) => {
+                            if apply_metadata {
+                                if !info.title.trim().is_empty() {
+                                    self.book_title = info.title.clone();
+                                }
+                                if !info.author.trim().is_empty() {
+                                    self.book_subtitle = info.author.clone();
+                                }
+                            }
+                            if self.custom_cover_path.is_none() {
+                                if let Some(cp) = &info.cover_preview {
+                                    let _ = self.load_preview_texture(ctx, Path::new(&cp.file), true);
+                                }
+                            }
+                            self.pdf_info = Some(info);
+                        }
+                        Err(e) => {
+                            self.inspect_error = Some(e);
                         }
                     }
-                    self.pdf_info = Some(info);
-                }
-                AsyncUiMsg::Inspected(Err(e)) => {
-                    self.inspecting = false;
-                    self.inspect_error = Some(e);
                 }
                 AsyncUiMsg::ConnectionTested(res) => {
                     self.testing_connection = false;
@@ -369,12 +465,13 @@ impl TraductorApp {
                         if let Some(first) = models.first() {
                             if self.cfg.ollama_model.trim().is_empty() {
                                 self.cfg.ollama_model = first.clone();
+                                self.mark_cfg_dirty();
                             }
                         }
                         self.ollama_models = models;
                         self.connection_status = Some((
                             true,
-                            format!("{} modelos detectados en Ollama.", self.ollama_models.len()),
+                            format!("{} modelos en Ollama", self.ollama_models.len()),
                         ));
                     }
                     Err(e) => {
@@ -386,15 +483,13 @@ impl TraductorApp {
                         if let Some(first) = models.first() {
                             if self.cfg.lmstudio_model.trim().is_empty() {
                                 self.cfg.lmstudio_model = first.clone();
+                                self.mark_cfg_dirty();
                             }
                         }
                         self.lmstudio_models = models;
                         self.connection_status = Some((
                             true,
-                            format!(
-                                "{} modelo(s) detectados en LM Studio.",
-                                self.lmstudio_models.len()
-                            ),
+                            format!("{} modelos en LM Studio", self.lmstudio_models.len()),
                         ));
                     }
                     Err(e) => {
@@ -406,6 +501,31 @@ impl TraductorApp {
                     self.selected_auto_idx = 0;
                     self.detection = report;
                 }
+                AsyncUiMsg::UpdateChecked(res) => {
+                    self.checking_update = false;
+                    match res {
+                        Ok(info) => {
+                            let msg = if info.is_newer {
+                                format!("Nueva versión disponible: {} ({})", info.tag, info.asset_name)
+                            } else {
+                                format!("Ya tienes la última versión (v{APP_VERSION}).")
+                            };
+                            self.updater_status = Some((true, msg));
+                            self.latest_release = Some(info);
+                        }
+                        Err(e) => {
+                            self.latest_release = None;
+                            self.updater_status = Some((false, e));
+                        }
+                    }
+                }
+                AsyncUiMsg::AppImageActionDone(res) => {
+                    self.updating_app = false;
+                    self.updater_status = Some(match res {
+                        Ok(s) => (true, s),
+                        Err(e) => (false, e),
+                    });
+                }
             }
         }
 
@@ -414,9 +534,16 @@ impl TraductorApp {
         if let Some(rx) = &mut self.pipeline_rx {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
-                    PipelineEvent::Log(line) => self.logs.push(line),
+                    PipelineEvent::Log(line) => {
+                        if self.logs.len() >= MAX_LOGS {
+                            self.logs.pop_front();
+                        }
+                        self.logs.push_back(line);
+                    }
                     PipelineEvent::Stage { title, progress } => {
-                        self.stage_title = title;
+                        if !self.cancelling {
+                            self.stage_title = title;
+                        }
                         self.progress = progress;
                     }
                     PipelineEvent::PhaseUpdate { phase, status } => {
@@ -440,12 +567,13 @@ impl TraductorApp {
                     }
                     PipelineEvent::ReadyToSave(result) => {
                         self.running = false;
+                        self.cancelling = false;
                         self.progress = 1.0;
                         if let Some(st) = self.started_at {
                             self.finished_elapsed = Some(st.elapsed());
                         }
                         self.stage_title = format!(
-                            "¡Listo! {:.1} MB ({} capítulos). Elige dónde guardar el HTML.",
+                            "Listo · {:.1} MB · {} caps",
                             result.size_mb, result.chapters_done
                         );
                         self.ready_result = Some(result);
@@ -454,6 +582,7 @@ impl TraductorApp {
                     }
                     PipelineEvent::Failed(err) => {
                         self.running = false;
+                        self.cancelling = false;
                         if let Some(st) = self.started_at {
                             self.finished_elapsed = Some(st.elapsed());
                         }
@@ -463,17 +592,24 @@ impl TraductorApp {
                             }
                         }
                         self.error_message = Some(err.clone());
-                        self.stage_title = "Error durante el proceso".to_string();
-                        self.logs.push(format!("ERROR: {err}"));
+                        self.stage_title = "Error en la traducción".to_string();
+                        if self.logs.len() >= MAX_LOGS {
+                            self.logs.pop_front();
+                        }
+                        self.logs.push_back(format!("ERROR: {err}"));
                         finished = true;
                     }
                     PipelineEvent::Cancelled => {
                         self.running = false;
+                        self.cancelling = false;
                         if let Some(st) = self.started_at {
                             self.finished_elapsed = Some(st.elapsed());
                         }
-                        self.stage_title = "Traducción cancelada (puedes reanudar más tarde)".to_string();
-                        self.logs.push("Proceso cancelado por el usuario.".to_string());
+                        self.stage_title = "Cancelado (puedes reanudar)".to_string();
+                        if self.logs.len() >= MAX_LOGS {
+                            self.logs.pop_front();
+                        }
+                        self.logs.push_back("Proceso cancelado.".to_string());
                         finished = true;
                     }
                 }
@@ -487,91 +623,77 @@ impl TraductorApp {
         }
     }
 
-    fn render_theme_selector(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Tema predeterminado del HTML final")
-                .strong()
-                .size(14.0),
-        );
-        ui.label(
-            RichText::new("Todos los temas estarán además disponibles en el menú desplegable dentro del HTML.")
-                .small()
-                .color(Color32::GRAY),
-        );
-        ui.add_space(6.0);
+    fn apply_zoom_delta(&mut self, ctx: &egui::Context, delta: f32) {
+        let next = ((self.cfg.ui_zoom + delta) * 10.0).round() / 10.0;
+        let clamped = next.clamp(0.7, 2.0);
+        if (clamped - self.cfg.ui_zoom).abs() > 0.001 {
+            self.cfg.ui_zoom = clamped;
+            ctx.set_zoom_factor(self.cfg.ui_zoom);
+            self.mark_cfg_dirty();
+        }
+    }
 
-        egui::Grid::new("theme_grid")
-            .num_columns(2)
-            .spacing([8.0, 8.0])
-            .show(ui, |ui| {
-                for (i, t) in THEMES.iter().enumerate() {
-                    let selected = self.cfg.default_theme == t.id;
-                    let fill = Color32::from_rgb(t.surface_bg[0], t.surface_bg[1], t.surface_bg[2]);
-                    let txt_col = Color32::from_rgb(t.text[0], t.text[1], t.text[2]);
-                    let acc_col = Color32::from_rgb(t.accent[0], t.accent[1], t.accent[2]);
-                    let side_col = Color32::from_rgb(t.sidebar_bg[0], t.sidebar_bg[1], t.sidebar_bg[2]);
+    fn reset_zoom(&mut self, ctx: &egui::Context) {
+        if (self.cfg.ui_zoom - 1.0).abs() > 0.001 {
+            self.cfg.ui_zoom = 1.0;
+            ctx.set_zoom_factor(1.0);
+            self.mark_cfg_dirty();
+        }
+    }
 
-                    let stroke = if selected {
-                        Stroke::new(2.2, Color32::from_rgb(22, 119, 200))
-                    } else {
-                        Stroke::new(1.0, Color32::from_gray(110))
-                    };
+    fn handle_zoom_shortcuts(&mut self, ctx: &egui::Context) {
+        let mut step: i32 = 0;
+        let mut do_reset = false;
+        let mut scroll_y: f32 = 0.0;
 
-                    let frame = egui::Frame::NONE
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(egui::Margin::same(8));
-
-                    let resp = frame
-                        .show(ui, |ui| {
-                            ui.set_min_width(185.0);
-                            ui.horizontal(|ui| {
-                                // Mini color preview bar
-                                let (rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(26.0, 26.0),
-                                    egui::Sense::hover(),
-                                );
-                                let left_rect = egui::Rect::from_min_max(
-                                    rect.min,
-                                    egui::pos2(rect.min.x + 9.0, rect.max.y),
-                                );
-                                let right_rect = egui::Rect::from_min_max(
-                                    egui::pos2(rect.min.x + 9.0, rect.min.y),
-                                    rect.max,
-                                );
-                                ui.painter().rect_filled(left_rect, CornerRadius::same(3), side_col);
-                                ui.painter().rect_filled(right_rect, CornerRadius::same(3), acc_col);
-
-                                ui.vertical(|ui| {
-                                    let prefix = if selected { "✓ " } else { "" };
-                                    ui.label(
-                                        RichText::new(format!("{prefix}{}", t.name))
-                                            .strong()
-                                            .size(12.5)
-                                            .color(txt_col),
-                                    );
-                                    ui.label(
-                                        RichText::new(t.desc)
-                                            .size(10.5)
-                                            .color(txt_col.gamma_multiply(0.75)),
-                                    );
-                                });
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-
-                    if resp.clicked() && !self.running {
-                        self.cfg.default_theme = t.id.to_string();
-                        self.cfg.save();
-                    }
-
-                    if i % 2 == 1 {
-                        ui.end_row();
+        ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            if !ctrl {
+                return;
+            }
+            let plus_key = i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals);
+            let minus_key = i.key_pressed(egui::Key::Minus);
+            if plus_key {
+                step = 1;
+            } else if minus_key {
+                step = -1;
+            } else if i.key_pressed(egui::Key::Num0) {
+                do_reset = true;
+            } else {
+                // Fallback for layouts where Ctrl+'+' emits Text event instead of Key::Plus
+                for ev in &i.events {
+                    if let egui::Event::Text(t) = ev {
+                        if t == "+" {
+                            step = 1;
+                        } else if t == "-" {
+                            step = -1;
+                        }
                     }
                 }
-            });
+            }
+            scroll_y = i.raw_scroll_delta.y;
+        });
+
+        if scroll_y.abs() > 0.1 {
+            self.scroll_zoom_accum += scroll_y;
+            if self.scroll_zoom_accum >= 40.0 {
+                step = 1;
+                self.scroll_zoom_accum = 0.0;
+            } else if self.scroll_zoom_accum <= -40.0 {
+                step = -1;
+                self.scroll_zoom_accum = 0.0;
+            }
+        } else {
+            self.scroll_zoom_accum *= 0.85;
+        }
+
+        if do_reset {
+            self.reset_zoom(ctx);
+        } else if step > 0 {
+            self.apply_zoom_delta(ctx, 0.1);
+        } else if step < 0 {
+            self.apply_zoom_delta(ctx, -0.1);
+        }
     }
 
     fn format_duration(d: Duration) -> String {
@@ -586,6 +708,45 @@ impl TraductorApp {
         }
     }
 
+    fn current_theme_name(&self) -> &'static str {
+        THEMES
+            .iter()
+            .find(|t| t.id == self.cfg.default_theme)
+            .map(|t| t.name)
+            .unwrap_or("Claro clínico")
+    }
+
+    fn render_theme_grid(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui_kit::section_title(ui, "Tema de lectura");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(self.current_theme_name()).small().color(ui_kit::TEXT_SECONDARY))
+                    .on_hover_text("El HTML final incluye un selector para cambiar entre los 12 temas");
+            });
+        });
+        ui.add_space(6.0);
+
+        let cols = 4;
+        let spacing = 7.0;
+        let cell_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(84.0);
+        egui::Grid::new("theme_grid_4x2")
+            .num_columns(cols)
+            .spacing([spacing, spacing])
+            .show(ui, |ui| {
+                for (i, t) in THEMES.iter().enumerate() {
+                    let selected = self.cfg.default_theme == t.id;
+                    let resp = ui_kit::theme_swatch_card(ui, t, selected, !self.running, cell_w);
+                    if resp.clicked() && !self.running {
+                        self.cfg.default_theme = t.id.to_string();
+                        self.mark_cfg_dirty();
+                    }
+                    if i % cols == cols - 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
     fn render_progress_window(&mut self, ctx: &egui::Context) {
         if !self.show_progress_window {
             return;
@@ -595,34 +756,34 @@ impl TraductorApp {
         let mut trigger_save = false;
         let mut trigger_cancel = false;
 
-        egui::Window::new("Progreso de la traducción")
+        egui::Window::new("Progreso")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(760.0, 560.0))
-            .min_size(Vec2::new(540.0, 400.0))
+            .default_size(Vec2::new(700.0, 520.0))
+            .min_size(Vec2::new(500.0, 380.0))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                // Header info: title + elapsed + ETA
+                // Header: Title + Elapsed + ETA
                 ui.horizontal(|ui| {
                     let title = if self.book_title.trim().is_empty() {
                         "Documento PDF".to_string()
                     } else {
                         self.book_title.clone()
                     };
-                    ui.label(RichText::new(title).strong().size(15.5));
+                    ui.label(RichText::new(title).strong().size(15.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let elapsed = self
                             .finished_elapsed
                             .or_else(|| self.started_at.map(|s| s.elapsed()))
                             .unwrap_or_default();
                         ui.label(
-                            RichText::new(format!("⏱ Transcurrido: {}", Self::format_duration(elapsed)))
+                            RichText::new(Self::format_duration(elapsed))
                                 .monospace()
-                                .small(),
+                                .small()
+                                .color(ui_kit::TEXT_SECONDARY),
                         );
 
-                        // Compute ETA from freshly translated units
                         if self.running && !self.unit_progress.is_empty() {
                             let fresh_done = self
                                 .unit_progress
@@ -639,10 +800,10 @@ impl TraductorApp {
                                     let per_unit = t_start.elapsed().as_secs_f64() / fresh_done as f64;
                                     let eta = Duration::from_secs_f64((per_unit * remaining as f64).max(1.0));
                                     ui.label(
-                                        RichText::new(format!("⏳ Restante aprox.: {}", Self::format_duration(eta)))
+                                        RichText::new(format!("~{} rest. ·", Self::format_duration(eta)))
                                             .monospace()
                                             .small()
-                                            .color(Color32::from_rgb(90, 175, 235)),
+                                            .color(ui_kit::ACCENT),
                                     );
                                 }
                             }
@@ -651,250 +812,293 @@ impl TraductorApp {
                 });
 
                 ui.add_space(6.0);
+
+                // Stage label + percentage + slim bar
                 let pct = (self.progress * 100.0).clamp(0.0, 100.0);
-                ui.add(
-                    egui::ProgressBar::new(self.progress)
-                        .desired_height(22.0)
-                        .text(format!("{pct:.0}% — {}", self.stage_title))
-                        .animate(self.running),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&self.stage_title).small().color(ui_kit::TEXT_SECONDARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{pct:.0}%")).monospace().strong());
+                    });
+                });
+                ui.add_space(3.0);
+                let bar_color = if self.error_message.is_some() {
+                    ui_kit::ERR
+                } else if self.ready_result.is_some() {
+                    ui_kit::OK
+                } else {
+                    ui_kit::ACCENT
+                };
+                ui_kit::slim_progress_bar(ui, self.progress, bar_color, ui.available_width(), 7.0);
+
+                ui.add_space(10.0);
+
+                // 6-phase pill stepper (3x2)
+                egui::Frame::NONE
+                    .fill(ui_kit::BG_INPUT)
+                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        let col_w = ((ui.available_width() - 16.0) / 3.0).max(120.0);
+                        egui::Grid::new("phases_grid")
+                            .num_columns(3)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                for (idx, phase) in PhaseId::ALL.iter().enumerate() {
+                                    let st = self.phase_states[phase.index()];
+                                    let (bg, border) = if st == PhaseStatus::Active {
+                                        (ui_kit::ACCENT_SOFT.gamma_multiply(0.55), Stroke::new(1.0, ui_kit::ACCENT))
+                                    } else {
+                                        (Color32::TRANSPARENT, Stroke::NONE)
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(bg)
+                                        .stroke(border)
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(6, 3))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(col_w - 12.0);
+                                            ui.horizontal(|ui| {
+                                                match st {
+                                                    PhaseStatus::Pending => {
+                                                        ui_kit::icon_pending_ring(ui);
+                                                        ui.label(RichText::new(phase.label()).small().color(ui_kit::TEXT_MUTED));
+                                                    }
+                                                    PhaseStatus::Active => {
+                                                        ui.spinner();
+                                                        ui.label(RichText::new(phase.label()).small().strong().color(Color32::WHITE));
+                                                    }
+                                                    PhaseStatus::Done => {
+                                                        ui_kit::icon_check(ui, ui_kit::OK);
+                                                        ui.label(RichText::new(phase.label()).small().color(ui_kit::OK));
+                                                    }
+                                                    PhaseStatus::Skipped => {
+                                                        ui_kit::icon_dash(ui, ui_kit::TEXT_MUTED);
+                                                        ui.label(RichText::new(phase.label()).small().color(ui_kit::TEXT_MUTED));
+                                                    }
+                                                    PhaseStatus::Error => {
+                                                        ui_kit::icon_cross(ui, ui_kit::ERR);
+                                                        ui.label(RichText::new(phase.label()).small().color(ui_kit::ERR));
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    if idx % 3 == 2 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+
                 ui.add_space(8.0);
 
-                // Phase stepper (2 rows x 3 cols)
-                ui.group(|ui| {
-                    ui.label(RichText::new("Etapas del flujo").strong().size(12.5));
-                    ui.add_space(4.0);
-                    egui::Grid::new("phases_grid")
-                        .num_columns(3)
-                        .spacing([14.0, 6.0])
-                        .show(ui, |ui| {
-                            for (idx, phase) in PhaseId::ALL.iter().enumerate() {
-                                let st = self.phase_states[phase.index()];
-                                ui.horizontal(|ui| {
-                                    match st {
-                                        PhaseStatus::Pending => {
-                                            ui.label(RichText::new("○").color(Color32::GRAY));
-                                            ui.label(RichText::new(phase.label()).color(Color32::GRAY).small());
-                                        }
-                                        PhaseStatus::Active => {
-                                            ui.spinner();
-                                            ui.label(
-                                                RichText::new(phase.label())
-                                                    .strong()
-                                                    .color(Color32::from_rgb(70, 165, 240))
-                                                    .small(),
-                                            );
-                                        }
-                                        PhaseStatus::Done => {
-                                            ui.label(RichText::new("✓").strong().color(Color32::from_rgb(45, 185, 110)));
-                                            ui.label(RichText::new(phase.label()).color(Color32::from_rgb(45, 185, 110)).small());
-                                        }
-                                        PhaseStatus::Skipped => {
-                                            ui.label(RichText::new("—").color(Color32::GRAY));
-                                            ui.label(RichText::new(format!("{} (omitida)", phase.label())).color(Color32::GRAY).small());
-                                        }
-                                        PhaseStatus::Error => {
-                                            ui.label(RichText::new("✕").strong().color(Color32::from_rgb(230, 80, 80)));
-                                            ui.label(RichText::new(phase.label()).color(Color32::from_rgb(230, 80, 80)).small());
-                                        }
-                                    }
-                                });
-                                if idx % 3 == 2 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
-                });
-
-                ui.add_space(6.0);
-
-                // Error banner if failed
+                // Calm Error / Ready banner
                 if let Some(err) = &self.error_message {
                     egui::Frame::NONE
-                        .fill(Color32::from_rgb(95, 24, 24))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(egui::Margin::same(8))
+                        .fill(ui_kit::ERR_BG)
+                        .stroke(Stroke::new(1.0, ui_kit::ERR_BORDER))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(9))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(format!("Error: {err}")).color(Color32::WHITE).small());
+                            ui.horizontal(|ui| {
+                                ui_kit::icon_cross(ui, ui_kit::ERR);
+                                ui.label(RichText::new(err).small().color(ui_kit::TEXT_PRIMARY));
+                            });
                         });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                 }
 
-                // Success / save banner inside progress window
                 if let Some(res) = &self.ready_result {
                     egui::Frame::NONE
-                        .fill(Color32::from_rgb(18, 72, 52))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(egui::Margin::same(8))
+                        .fill(ui_kit::OK_BG)
+                        .stroke(Stroke::new(1.0, ui_kit::OK_BORDER))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(9))
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal(|ui| {
+                                ui_kit::icon_check(ui, ui_kit::OK);
                                 ui.label(
                                     RichText::new(format!(
-                                        "✓ Traducción finalizada: {:.1} MB ({} capítulos). El PDF original no fue modificado.",
+                                        "HTML generado · {:.1} MB · {} capítulos",
                                         res.size_mb, res.chapters_done
                                     ))
                                     .strong()
-                                    .color(Color32::WHITE)
-                                    .small(),
+                                    .small()
+                                    .color(ui_kit::TEXT_PRIMARY),
                                 );
                             });
                             if let Some((ok, msg)) = &self.save_feedback {
                                 ui.label(
-                                    RichText::new(msg).small().color(if *ok {
-                                        Color32::from_rgb(185, 245, 215)
-                                    } else {
-                                        Color32::from_rgb(255, 215, 160)
-                                    }),
+                                    RichText::new(msg)
+                                        .small()
+                                        .color(if *ok { ui_kit::OK } else { ui_kit::WARN }),
                                 );
                             }
                         });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                 }
 
-                // Live chapters / parts progress list
+                // Scannable chapter list
                 let total_u = self.unit_progress.len();
                 let done_u = self
                     .unit_progress
                     .iter()
                     .filter(|u| matches!(u.status, UnitStatus::Done | UnitStatus::Resumed))
                     .count();
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Capítulos / fragmentos").strong().size(12.5));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Capítulos").strong().small().color(ui_kit::TEXT_SECONDARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if total_u > 0 {
                             ui.label(
-                                RichText::new(format!("({done_u}/{total_u} completados)"))
+                                RichText::new(format!("{done_u} / {total_u}"))
+                                    .monospace()
                                     .small()
-                                    .color(Color32::GRAY),
+                                    .color(ui_kit::TEXT_MUTED),
                             );
                         }
                     });
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("progress_units_scroll")
-                        .max_height(180.0)
-                        .show(ui, |ui| {
-                            if self.unit_progress.is_empty() {
-                                ui.label(
-                                    RichText::new("Esperando lista de capítulos tras la extracción del PDF...")
-                                        .small()
-                                        .color(Color32::GRAY),
-                                );
-                            } else {
-                                egui::Grid::new("units_table")
-                                    .num_columns(4)
-                                    .striped(true)
-                                    .spacing([10.0, 4.0])
-                                    .show(ui, |ui| {
-                                        ui.label(RichText::new("Cap.").strong().small());
-                                        ui.label(RichText::new("Título").strong().small());
-                                        ui.label(RichText::new("Estado").strong().small());
-                                        ui.label(RichText::new("Detalle").strong().small());
-                                        ui.end_row();
-
-                                        for u in &self.unit_progress {
-                                            let cap_lbl = if u.total_parts > 1 {
-                                                format!("{:02} ({}/{})", u.cap, u.part, u.total_parts)
-                                            } else {
-                                                format!("{:02}", u.cap)
-                                            };
-                                            ui.label(RichText::new(cap_lbl).monospace().small());
-                                            let short_title: String = u.title_en.chars().take(42).collect();
-                                            ui.label(RichText::new(short_title).small());
-                                            ui.horizontal(|ui| match u.status {
-                                                UnitStatus::Pending => {
-                                                    ui.label(RichText::new("Pendiente").small().color(Color32::GRAY));
-                                                }
-                                                UnitStatus::Running => {
-                                                    ui.spinner();
-                                                    ui.label(
-                                                        RichText::new("Traduciendo")
-                                                            .small()
-                                                            .strong()
-                                                            .color(Color32::from_rgb(70, 165, 240)),
-                                                    );
-                                                }
-                                                UnitStatus::Done => {
-                                                    ui.label(
-                                                        RichText::new("✓ Completado")
-                                                            .small()
-                                                            .color(Color32::from_rgb(45, 185, 110)),
-                                                    );
-                                                }
-                                                UnitStatus::Resumed => {
-                                                    ui.label(
-                                                        RichText::new("↷ Reanudado")
-                                                            .small()
-                                                            .color(Color32::from_rgb(130, 195, 165)),
-                                                    );
-                                                }
-                                                UnitStatus::Error => {
-                                                    ui.label(
-                                                        RichText::new("✕ Error")
-                                                            .small()
-                                                            .color(Color32::from_rgb(230, 80, 80)),
-                                                    );
-                                                }
-                                            });
-                                            ui.label(RichText::new(&u.detail).small().color(Color32::GRAY));
-                                            ui.end_row();
-                                        }
-                                    });
-                            }
-                        });
                 });
+                ui.add_space(4.0);
+
+                egui::Frame::NONE
+                    .fill(ui_kit::BG_INPUT)
+                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("progress_units_scroll")
+                            .max_height(185.0)
+                            .show(ui, |ui| {
+                                if self.unit_progress.is_empty() {
+                                    ui.label(
+                                        RichText::new("Extrayendo estructura del PDF...")
+                                            .small()
+                                            .color(ui_kit::TEXT_MUTED),
+                                    );
+                                } else {
+                                    egui::Grid::new("units_table")
+                                        .num_columns(4)
+                                        .striped(true)
+                                        .spacing([10.0, 5.0])
+                                        .show(ui, |ui| {
+                                            for u in &self.unit_progress {
+                                                let cap_lbl = if u.total_parts > 1 {
+                                                    format!("{:02}·{}/{}", u.cap, u.part, u.total_parts)
+                                                } else {
+                                                    format!("{:02}", u.cap)
+                                                };
+                                                ui.label(
+                                                    RichText::new(cap_lbl)
+                                                        .monospace()
+                                                        .small()
+                                                        .color(ui_kit::TEXT_MUTED),
+                                                );
+                                                let short_t: String = u.title_en.chars().take(40).collect();
+                                                ui.label(RichText::new(short_t).small())
+                                                    .on_hover_text(&u.title_en);
+                                                ui.horizontal(|ui| match u.status {
+                                                    UnitStatus::Pending => {
+                                                        ui_kit::icon_pending_ring(ui);
+                                                        ui.label(RichText::new("Pendiente").small().color(ui_kit::TEXT_MUTED));
+                                                    }
+                                                    UnitStatus::Running => {
+                                                        ui.spinner();
+                                                        ui.label(RichText::new("Traduciendo").small().strong().color(ui_kit::ACCENT));
+                                                    }
+                                                    UnitStatus::Done => {
+                                                        ui_kit::icon_check(ui, ui_kit::OK);
+                                                        ui.label(RichText::new("Listo").small().color(ui_kit::OK));
+                                                    }
+                                                    UnitStatus::Resumed => {
+                                                        ui_kit::icon_resumed(ui, ui_kit::TEAL);
+                                                        ui.label(RichText::new("Reanudado").small().color(ui_kit::TEAL));
+                                                    }
+                                                    UnitStatus::Error => {
+                                                        ui_kit::icon_cross(ui, ui_kit::ERR);
+                                                        ui.label(RichText::new("Error").small().color(ui_kit::ERR));
+                                                    }
+                                                });
+                                                ui.label(
+                                                    RichText::new(&u.detail)
+                                                        .small()
+                                                        .color(ui_kit::TEXT_MUTED),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                            });
+                    });
 
                 ui.add_space(6.0);
 
-                // Live technical log inside progress window
-                ui.collapsing("📋 Registro detallado en tiempo real", |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("progress_win_log")
-                        .max_height(130.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &self.logs {
-                                ui.label(RichText::new(line).monospace().size(10.5));
-                            }
+                // Collapsible virtualized technical log
+                let log_header = format!("Registro técnico ({})", self.logs.len());
+                egui::CollapsingHeader::new(RichText::new(log_header).small().color(ui_kit::TEXT_SECONDARY))
+                    .id_salt("progress_log_collapse")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui_kit::ghost_button(ui, !self.logs.is_empty(), "Copiar").clicked() {
+                                    let joined: String = self
+                                        .logs
+                                        .iter()
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    ctx.copy_text(joined);
+                                }
+                            });
                         });
-                });
+                        egui::Frame::NONE
+                            .fill(ui_kit::BG_INPUT)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(6))
+                            .show(ui, |ui| {
+                                let total_rows = self.logs.len();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("progress_win_log")
+                                    .max_height(120.0)
+                                    .stick_to_bottom(true)
+                                    .show_rows(ui, 15.0, total_rows, |ui, range| {
+                                        for idx in range {
+                                            if let Some(line) = self.logs.get(idx) {
+                                                ui.label(
+                                                    RichText::new(line)
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(ui_kit::TEXT_SECONDARY),
+                                                );
+                                            }
+                                        }
+                                    });
+                            });
+                    });
 
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(4.0);
 
-                // Bottom action buttons inside progress window
+                // Window footer
                 ui.horizontal(|ui| {
                     if self.running {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Cancelar traducción").color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(175, 42, 42)),
-                            )
-                            .clicked()
-                        {
+                        let lbl = if self.cancelling { "Cancelando..." } else { "Cancelar" };
+                        if ui_kit::danger_button(ui, !self.cancelling, lbl).clicked() {
                             trigger_cancel = true;
                         }
                     } else if self.ready_result.is_some() {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("💾 Guardar HTML en...").strong().color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(13, 86, 140)),
-                            )
-                            .clicked()
-                        {
+                        if ui_kit::primary_button(ui, true, "Guardar HTML...", Vec2::new(135.0, 28.0)).clicked() {
                             trigger_save = true;
                         }
                         if let Some(saved) = &self.saved_html_path {
-                            if ui.button("🌐 Abrir HTML").clicked() {
+                            if ui_kit::secondary_button(ui, true, "Abrir HTML").clicked() {
                                 let _ = open::that(saved);
                             }
                             if let Some(dir) = saved.parent() {
-                                if ui.button("📁 Abrir carpeta").clicked() {
+                                if ui_kit::secondary_button(ui, true, "Carpeta").clicked() {
                                     let _ = open::that(dir);
                                 }
                             }
@@ -902,7 +1106,7 @@ impl TraductorApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Ocultar ventana").clicked() {
+                        if ui_kit::ghost_button(ui, true, "Ocultar").clicked() {
                             hide_clicked = true;
                         }
                     });
@@ -911,22 +1115,264 @@ impl TraductorApp {
 
         self.show_progress_window = open && !hide_clicked;
         if trigger_cancel {
-            self.cancel_flag.store(true, Ordering::Relaxed);
+            self.request_cancel();
         }
         if trigger_save {
             self.prompt_save_html();
         }
     }
+
+    fn render_about_window(&mut self, ctx: &egui::Context) {
+        if !self.show_about_window {
+            return;
+        }
+        let mut open = self.show_about_window;
+        let mut close_clicked = false;
+        let mut trigger_check = false;
+        let mut trigger_install_local = false;
+        let mut trigger_download_update = false;
+
+        egui::Window::new("Acerca de")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(470.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Traductor PDF a HTML")
+                            .strong()
+                            .size(16.0)
+                            .color(ui_kit::TEXT_PRIMARY),
+                    );
+                    egui::Frame::NONE
+                        .fill(ui_kit::ACCENT_SOFT)
+                        .stroke(Stroke::new(1.0, ui_kit::ACCENT))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("v{APP_VERSION}"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(Color32::WHITE),
+                            );
+                        });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Convierte libros y documentos PDF en ediciones HTML autocontenidas con figuras, tablas, 12 temas editoriales y guías clínicas.")
+                        .small()
+                        .color(ui_kit::TEXT_SECONDARY),
+                );
+
+                ui.add_space(10.0);
+
+                // Author card
+                egui::Frame::NONE
+                    .fill(ui_kit::BG_INPUT)
+                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(11))
+                    .show(ui, |ui| {
+                        egui::Grid::new("about_author_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Autor").small().color(ui_kit::TEXT_MUTED));
+                                ui.label(RichText::new(APP_AUTHOR).strong().color(ui_kit::TEXT_PRIMARY));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Correo").small().color(ui_kit::TEXT_MUTED));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(APP_EMAIL).monospace().small().color(ui_kit::ACCENT));
+                                    if ui_kit::ghost_button(ui, true, "Copiar").clicked() {
+                                        ctx.copy_text(APP_EMAIL.to_string());
+                                        self.updater_status = Some((true, "Correo copiado al portapapeles.".to_string()));
+                                    }
+                                    if ui_kit::ghost_button(ui, true, "Escribir").clicked() {
+                                        let _ = open::that(format!("mailto:{APP_EMAIL}"));
+                                    }
+                                });
+                                ui.end_row();
+                            });
+                    });
+
+                ui.add_space(10.0);
+
+                // AppImage installation & GitHub updates card
+                egui::Frame::NONE
+                    .fill(ui_kit::BG_INPUT)
+                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(11))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Instalación y actualizaciones (appimage-setup)")
+                                .strong()
+                                .small()
+                                .color(ui_kit::TEXT_PRIMARY),
+                        );
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("GitHub").small().color(ui_kit::TEXT_SECONDARY));
+                            if ui
+                                .add_enabled(
+                                    !self.checking_update && !self.updating_app,
+                                    egui::TextEdit::singleline(&mut self.cfg.github_repo)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("usuario/repositorio"),
+                                )
+                                .changed()
+                            {
+                                self.mark_cfg_dirty();
+                            }
+                        });
+
+                        ui.add_space(7.0);
+                        let busy = self.checking_update || self.updating_app;
+                        ui.horizontal_wrapped(|ui| {
+                            if ui_kit::secondary_button(ui, !busy, "Instalar en el menú")
+                                .on_hover_text("Instala la .AppImage en ~/AppImages y crea el acceso en el menú del sistema")
+                                .clicked()
+                            {
+                                trigger_install_local = true;
+                            }
+                            if ui_kit::secondary_button(ui, !busy, "Buscar actualización")
+                                .on_hover_text("Consulta el último release en GitHub Releases")
+                                .clicked()
+                            {
+                                trigger_check = true;
+                            }
+                            if let Some(rel) = &self.latest_release {
+                                if rel.is_newer {
+                                    let btn_lbl = format!("Actualizar a {}", rel.tag);
+                                    if ui_kit::primary_button(ui, !busy, &btn_lbl, Vec2::new(140.0, 26.0)).clicked() {
+                                        trigger_download_update = true;
+                                    }
+                                }
+                                if !rel.html_url.is_empty()
+                                    && ui_kit::ghost_button(ui, true, "Ver release").clicked()
+                                {
+                                    let _ = open::that(&rel.html_url);
+                                }
+                            }
+                        });
+
+                        if self.checking_update {
+                            ui.add_space(5.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Consultando GitHub Releases...").small().color(ui_kit::TEXT_SECONDARY));
+                            });
+                        } else if self.updating_app {
+                            ui.add_space(5.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Instalando / actualizando AppImage...").small().color(ui_kit::TEXT_SECONDARY));
+                            });
+                        } else if let Some((ok, msg)) = &self.updater_status {
+                            ui.add_space(5.0);
+                            ui.horizontal(|ui| {
+                                if *ok {
+                                    ui_kit::icon_check(ui, ui_kit::OK);
+                                } else {
+                                    ui_kit::icon_cross(ui, ui_kit::ERR);
+                                }
+                                ui.label(
+                                    RichText::new(msg)
+                                        .small()
+                                        .color(if *ok { ui_kit::OK } else { ui_kit::ERR }),
+                                );
+                            });
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui_kit::ghost_button(ui, true, "Cerrar").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        self.show_about_window = open && !close_clicked;
+
+        if trigger_check {
+            self.cfg.save();
+            self.checking_update = true;
+            self.updater_status = None;
+            let repo = self.cfg.github_repo.clone();
+            let tx = self.ui_tx.clone();
+            self.rt.spawn(async move {
+                let res = check_github_release(&repo, APP_VERSION).await;
+                let _ = tx.send(AsyncUiMsg::UpdateChecked(res));
+            });
+        }
+
+        if trigger_install_local {
+            let target = current_appimage_path().or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title("Seleccionar archivo .AppImage para instalar")
+                    .add_filter("AppImage", &["AppImage", "appimage"])
+                    .pick_file()
+            });
+            if let Some(app_path) = target {
+                self.updating_app = true;
+                self.updater_status = None;
+                let tx = self.ui_tx.clone();
+                self.rt.spawn(async move {
+                    let res = install_appimage_file(&app_path, false).await;
+                    let _ = tx.send(AsyncUiMsg::AppImageActionDone(res));
+                });
+            } else {
+                self.updater_status = Some((
+                    false,
+                    "No se seleccionó ninguna .AppImage para instalar.".to_string(),
+                ));
+            }
+        }
+
+        if trigger_download_update {
+            if let Some(rel) = self.latest_release.clone() {
+                self.updating_app = true;
+                self.updater_status = None;
+                let tx = self.ui_tx.clone();
+                self.rt.spawn(async move {
+                    let res = download_and_install_release(rel).await;
+                    let _ = tx.send(AsyncUiMsg::AppImageActionDone(res));
+                });
+            }
+        }
+    }
 }
 
 impl eframe::App for TraductorApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_signal.cancel();
+        self.cfg.save();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_zoom_shortcuts(ctx);
+        self.flush_cfg_if_due();
         self.poll_async(ctx);
-        if self.running || self.inspecting || self.testing_connection || self.detecting_ai {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        if self.running
+            || self.inspecting
+            || self.testing_connection
+            || self.detecting_ai
+            || self.checking_update
+            || self.updating_app
+        {
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
 
-        // Handle drag & drop of PDF files anywhere on the window
+        // Drag & drop PDF anywhere on the window
+        let file_hovered = !self.running && ctx.input(|i| !i.raw.hovered_files.is_empty());
         if !self.running {
             let dropped: Vec<PathBuf> = ctx.input(|i| {
                 i.raw
@@ -947,855 +1393,1074 @@ impl eframe::App for TraductorApp {
             }
         }
 
-        // Top header bar
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading(
-                    RichText::new(format!("Traductor PDF a HTML v{APP_VERSION}"))
-                        .strong(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match &self.paths {
-                        Ok(p) => {
-                            ui.label(
-                                RichText::new("● Motor autocontenido listo")
-                                    .color(Color32::from_rgb(34, 150, 90))
-                                    .small(),
-                            )
-                            .on_hover_text(format!(
-                                "Python: {}\nScripts: {}",
-                                p.python_bin.display(),
-                                p.scripts_dir.display()
-                            ));
-                        }
-                        Err(e) => {
-                            ui.label(RichText::new("● Motor no detectado").color(Color32::RED).small())
-                                .on_hover_text(e);
-                        }
-                    }
-                });
-            });
-            ui.add_space(4.0);
-        });
-
-        // Bottom status & action bar
-        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let reserved = if self.has_progress_session { 360.0 } else { 230.0 };
-                ui.add(
-                    egui::ProgressBar::new(self.progress)
-                        .desired_width((ui.available_width() - reserved).max(120.0))
-                        .text(&self.stage_title),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.running {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Cancelar").color(Color32::WHITE))
-                                    .fill(Color32::from_rgb(175, 42, 42)),
-                            )
-                            .clicked()
-                        {
-                            self.cancel_flag.store(true, Ordering::Relaxed);
-                        }
-                    } else {
-                        let can_start = self.pdf_path.is_some() && self.paths.is_ok();
-                        if ui
-                            .add_enabled(
-                                can_start,
-                                egui::Button::new(
-                                    RichText::new("Traducir y generar HTML")
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(13, 86, 140))
-                                .min_size(Vec2::new(205.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            self.start_translation();
-                        }
-                    }
-
-                    if self.has_progress_session
-                        && ui.button("📊 Ver progreso").clicked()
-                    {
-                        self.show_progress_window = true;
-                    }
-                });
-            });
-            ui.add_space(4.0);
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Err(e) = &self.paths {
+        // ================= TOP HEADER =================
+        egui::TopBottomPanel::top("header")
+            .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(90, 22, 22))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(e).color(Color32::WHITE));
-                    });
-                ui.add_space(8.0);
-            }
-
-            // Highlight banner when HTML is ready to save / already saved
-            if let Some(res) = self.ready_result.clone() {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(20, 72, 54))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                    .fill(ui_kit::BG_CANVAS)
+                    .inner_margin(Margin::symmetric(16, 9))
+                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Traductor PDF a HTML")
+                            .strong()
+                            .size(14.5)
+                            .color(ui_kit::TEXT_PRIMARY),
+                    );
+                    egui::Frame::NONE
+                        .fill(ui_kit::BG_SURFACE_ALT)
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "✓ HTML generado ({:.1} MB · {} capítulos).",
-                                    res.size_mb, res.chapters_done
-                                ))
-                                .strong()
-                                .color(Color32::WHITE),
+                                RichText::new(format!("v{APP_VERSION}"))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(ui_kit::TEXT_MUTED),
                             );
-                            if ui.button("💾 Guardar HTML en...").clicked() {
-                                self.prompt_save_html();
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        match &self.paths {
+                            Ok(p) => {
+                                let hover = format!(
+                                    "Python: {}\nScripts: {}",
+                                    p.python_bin.display(),
+                                    p.scripts_dir.display()
+                                );
+                                ui.label(RichText::new("Motor listo").small().color(ui_kit::TEXT_SECONDARY))
+                                    .on_hover_text(&hover);
+                                ui_kit::status_dot(ui, ui_kit::OK, true);
                             }
-                            if let Some(saved) = &self.saved_html_path {
-                                if ui.button("🌐 Abrir HTML").clicked() {
-                                    let _ = open::that(saved);
+                            Err(e) => {
+                                ui.label(RichText::new("Sin motor").small().color(ui_kit::ERR))
+                                    .on_hover_text(e);
+                                ui_kit::status_dot(ui, ui_kit::ERR, false);
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Compact zoom pill
+                        egui::Frame::NONE
+                            .fill(ui_kit::BG_SURFACE)
+                            .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(3, 1))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let zoom_pct = (self.cfg.ui_zoom * 100.0).round() as i32;
+                                if ui_kit::ghost_button(ui, true, "+")
+                                    .on_hover_text("Aumentar zoom (Ctrl +)")
+                                    .clicked()
+                                {
+                                    self.apply_zoom_delta(ctx, 0.1);
                                 }
-                                if let Some(dir) = saved.parent() {
-                                    if ui.button("📁 Abrir carpeta").clicked() {
-                                        let _ = open::that(dir);
+                                if ui_kit::ghost_button(ui, true, &format!("{zoom_pct}%"))
+                                    .on_hover_text("Restablecer 100% (Ctrl 0)")
+                                    .clicked()
+                                {
+                                    self.reset_zoom(ctx);
+                                }
+                                if ui_kit::ghost_button(ui, true, "-")
+                                    .on_hover_text("Disminuir zoom (Ctrl -)")
+                                    .clicked()
+                                {
+                                    self.apply_zoom_delta(ctx, -0.1);
+                                }
+                            });
+
+                        ui.add_space(4.0);
+                        if ui_kit::ghost_button(ui, true, "Acerca de")
+                            .on_hover_text("Autor, instalación con appimage-setup y actualizaciones desde GitHub")
+                            .clicked()
+                        {
+                            self.show_about_window = true;
+                        }
+                    });
+                });
+            });
+
+        // ================= BOTTOM ACTION BAR =================
+        egui::TopBottomPanel::bottom("footer")
+            .frame(
+                egui::Frame::NONE
+                    .fill(ui_kit::BG_CANVAS)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if self.running {
+                        let pct = (self.progress * 100.0).clamp(0.0, 100.0);
+                        ui_kit::slim_progress_bar(ui, self.progress, ui_kit::ACCENT, 180.0, 6.0);
+                        ui.label(
+                            RichText::new(format!("{pct:.0}%"))
+                                .monospace()
+                                .small()
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(&self.stage_title)
+                                .small()
+                                .color(ui_kit::TEXT_SECONDARY),
+                        );
+                    } else if let Some(info) = &self.pdf_info {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} págs · {} caps · {}",
+                                info.num_pages,
+                                info.num_chapters,
+                                self.current_theme_name()
+                            ))
+                            .small()
+                            .color(ui_kit::TEXT_MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Selecciona o arrastra un PDF para comenzar")
+                                .small()
+                                .color(ui_kit::TEXT_MUTED),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.running {
+                            let lbl = if self.cancelling { "Cancelando..." } else { "Cancelar" };
+                            if ui_kit::danger_button(ui, !self.cancelling, lbl).clicked() {
+                                self.request_cancel();
+                            }
+                        } else {
+                            let ai_ready =
+                                self.cfg.provider != ProviderKind::Auto || !self.detecting_ai;
+                            let can_start = self.pdf_path.is_some()
+                                && self.paths.is_ok()
+                                && !self.inspecting
+                                && ai_ready;
+                            if ui_kit::primary_button(
+                                ui,
+                                can_start,
+                                "Traducir a HTML",
+                                Vec2::new(158.0, 32.0),
+                            )
+                            .clicked()
+                            {
+                                self.start_translation();
+                            }
+                        }
+
+                        if self.has_progress_session
+                            && ui_kit::secondary_button(ui, true, "Ver progreso").clicked()
+                        {
+                            self.show_progress_window = true;
+                        }
+                    });
+                });
+            });
+
+        // ================= CENTRAL WORKSPACE =================
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(ui_kit::BG_CANVAS).inner_margin(Margin::same(16)))
+            .show(ctx, |ui| {
+                // Conditional error / ready banners
+                if let Err(e) = &self.paths {
+                    egui::Frame::NONE
+                        .fill(ui_kit::ERR_BG)
+                        .stroke(Stroke::new(1.0, ui_kit::ERR_BORDER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui_kit::icon_cross(ui, ui_kit::ERR);
+                                ui.label(RichText::new(e).small().color(ui_kit::TEXT_PRIMARY));
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                if let Some(res) = self.ready_result.clone() {
+                    egui::Frame::NONE
+                        .fill(ui_kit::OK_BG)
+                        .stroke(Stroke::new(1.0, ui_kit::OK_BORDER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui_kit::icon_check(ui, ui_kit::OK);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "HTML listo · {:.1} MB · {} capítulos",
+                                        res.size_mb, res.chapters_done
+                                    ))
+                                    .strong()
+                                    .small()
+                                    .color(ui_kit::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if let Some(saved) = &self.saved_html_path {
+                                        if let Some(dir) = saved.parent() {
+                                            if ui_kit::secondary_button(ui, true, "Carpeta").clicked() {
+                                                let _ = open::that(dir);
+                                            }
+                                        }
+                                        if ui_kit::secondary_button(ui, true, "Abrir").clicked() {
+                                            let _ = open::that(saved);
+                                        }
                                     }
-                                }
+                                    if ui_kit::primary_button(ui, true, "Guardar HTML...", Vec2::new(124.0, 26.0)).clicked() {
+                                        self.prompt_save_html();
+                                    }
+                                });
+                            });
+                            if let Some((ok, msg)) = &self.save_feedback {
+                                ui.label(
+                                    RichText::new(msg)
+                                        .small()
+                                        .color(if *ok { ui_kit::OK } else { ui_kit::WARN }),
+                                );
                             }
                         });
-                        if let Some((ok, msg)) = &self.save_feedback {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(msg)
-                                    .small()
-                                    .color(if *ok {
-                                        Color32::from_rgb(185, 245, 215)
-                                    } else {
-                                        Color32::from_rgb(255, 210, 160)
-                                    }),
-                            );
-                        }
-                    });
-                ui.add_space(10.0);
-            }
+                    ui.add_space(10.0);
+                }
 
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.columns(2, |cols| {
-                    // ================= LEFT COLUMN: PDF, COVER, THEME =================
-                    cols[0].group(|ui| {
-                        ui.label(RichText::new("1. Documento PDF (no se borra ni modifica)").strong().size(14.5));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(!self.running, egui::Button::new("📂 Seleccionar PDF..."))
-                                .clicked()
-                            {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.columns(2, |cols| {
+                        // ================= LEFT COLUMN: DOCUMENTO, PORTADA, TEMA =================
+                        ui_kit::card(&mut cols[0], |ui| {
+                            ui.horizontal(|ui| {
+                                ui_kit::section_title(ui, "Documento");
+                                if self.pdf_path.is_some() {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui_kit::ghost_button(ui, !self.running, "Cambiar").clicked() {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .set_title("Seleccionar PDF")
+                                                .add_filter("PDF", &["pdf"])
+                                                .pick_file()
+                                            {
+                                                self.select_pdf(path);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            ui.add_space(6.0);
+
+                            if let Some(pdf) = &self.pdf_path.clone() {
+                                let fname = pdf
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("documento.pdf");
+                                ui.label(RichText::new(fname).strong().size(13.0))
+                                    .on_hover_text(pdf.display().to_string());
+
+                                ui.horizontal(|ui| {
+                                    if self.inspecting {
+                                        ui.spinner();
+                                        ui.label(RichText::new("Analizando...").small().color(ui_kit::TEXT_SECONDARY));
+                                    } else if let Some(err) = &self.inspect_error {
+                                        ui_kit::icon_cross(ui, ui_kit::ERR);
+                                        ui.label(RichText::new(err).small().color(ui_kit::ERR));
+                                    } else if let Some(info) = &self.pdf_info {
+                                        ui_kit::status_dot(ui, ui_kit::OK, false);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} págs · {} capítulos",
+                                                info.num_pages, info.num_chapters
+                                            ))
+                                            .small()
+                                            .color(ui_kit::TEXT_SECONDARY),
+                                        )
+                                        .on_hover_text("El PDF original solo se lee y nunca se borra");
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+                                ui.add_enabled(
+                                    !self.running,
+                                    egui::TextEdit::singleline(&mut self.book_title)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Título del HTML en español"),
+                                );
+
+                                ui.add_space(4.0);
+                                egui::CollapsingHeader::new(
+                                    RichText::new("Metadatos editoriales")
+                                        .small()
+                                        .color(ui_kit::TEXT_SECONDARY),
+                                )
+                                .id_salt("meta_collapse")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("meta_grid")
+                                        .num_columns(2)
+                                        .spacing([8.0, 6.0])
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("Subtítulo").small().color(ui_kit::TEXT_SECONDARY));
+                                            ui.add_enabled(
+                                                !self.running,
+                                                egui::TextEdit::singleline(&mut self.book_subtitle)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("Autores · Editorial · Edición"),
+                                            );
+                                            ui.end_row();
+
+                                            ui.label(RichText::new("Etiqueta").small().color(ui_kit::TEXT_SECONDARY));
+                                            ui.add_enabled(
+                                                !self.running,
+                                                egui::TextEdit::singleline(&mut self.book_kicker)
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                            ui.end_row();
+                                        });
+                                });
+                            } else if ui_kit::pdf_dropzone(ui, !self.running, file_hovered).clicked() {
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("Seleccionar libro o artículo PDF")
-                                    .add_filter("Documentos PDF", &["pdf"])
+                                    .set_title("Seleccionar PDF")
+                                    .add_filter("PDF", &["pdf"])
                                     .pick_file()
                                 {
                                     self.select_pdf(path);
                                 }
                             }
-                            ui.label(
-                                RichText::new("o arrastra un archivo .pdf aquí")
-                                    .small()
-                                    .color(Color32::GRAY),
-                            );
                         });
 
-                        if let Some(pdf) = &self.pdf_path {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!("Archivo: {}", pdf.display()))
-                                    .small()
-                                    .monospace(),
-                            );
-                        }
-                        if self.inspecting {
+                        cols[0].add_space(10.0);
+
+                        // Cover Card
+                        ui_kit::card(&mut cols[0], |ui| {
                             ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Analizando capítulos y portada del PDF...");
+                                ui_kit::section_title(ui, "Portada");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let changed = ui_kit::segmented_control(
+                                        ui,
+                                        !self.running,
+                                        &mut self.cfg.cover_mode,
+                                        &[
+                                            (CoverMode::PdfImage, "Imagen", "Portada con imagen del PDF o archivo propio"),
+                                            (CoverMode::EditorialOnly, "Editorial", "Solo título y estadísticas, sin imagen"),
+                                            (CoverMode::None, "Ninguna", "Abrir directo en índice y capítulos"),
+                                        ],
+                                    );
+                                    if changed {
+                                        self.mark_cfg_dirty();
+                                    }
+                                });
                             });
-                        }
-                        if let Some(err) = &self.inspect_error {
-                            ui.label(RichText::new(err).color(Color32::RED).small());
-                        }
-                        if let Some(info) = &self.pdf_info {
-                            ui.label(
-                                RichText::new(format!(
-                                    "✓ {} páginas · {} capítulos detectados (PDF original protegido)",
-                                    info.num_pages, info.num_chapters
-                                ))
-                                .small()
-                                .color(Color32::from_rgb(40, 155, 95)),
-                            );
-                        }
 
-                        ui.add_space(8.0);
-                        egui::Grid::new("meta_grid")
-                            .num_columns(2)
-                            .spacing([8.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.label("Título (ES):");
-                                ui.add_enabled(
-                                    !self.running,
-                                    egui::TextEdit::singleline(&mut self.book_title)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text("Ej. Tratado de Cardiología"),
-                                );
-                                ui.end_row();
+                            if self.cfg.cover_mode != CoverMode::None {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        if self.cfg.cover_mode == CoverMode::PdfImage {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("Página").small().color(ui_kit::TEXT_SECONDARY));
+                                                let max_p = self
+                                                    .pdf_info
+                                                    .as_ref()
+                                                    .map(|i| i.num_pages.max(1))
+                                                    .unwrap_or(999);
+                                                let dv = ui.add_enabled(
+                                                    !self.running && self.custom_cover_path.is_none(),
+                                                    egui::DragValue::new(&mut self.cover_page)
+                                                        .range(1..=max_p),
+                                                );
+                                                // Debounce inspect until drag stops or Enter/focus loss
+                                                if (dv.drag_stopped() || dv.lost_focus())
+                                                    && self.cover_page != self.last_inspected_cover_page
+                                                    && self.pdf_path.is_some()
+                                                {
+                                                    self.trigger_inspect(false);
+                                                }
 
-                                ui.label("Subtítulo / Autores:");
-                                ui.add_enabled(
-                                    !self.running,
-                                    egui::TextEdit::singleline(&mut self.book_subtitle)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text("Autores · Editorial · Edición"),
-                                );
-                                ui.end_row();
-
-                                ui.label("Etiqueta superior:");
-                                ui.add_enabled(
-                                    !self.running,
-                                    egui::TextEdit::singleline(&mut self.book_kicker)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                ui.end_row();
-                            });
-                    });
-
-                    cols[0].add_space(8.0);
-
-                    // Cover section
-                    cols[0].group(|ui| {
-                        ui.label(RichText::new("2. Portada de la página principal").strong().size(14.5));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.set_min_width(240.0);
-                                let mut mode_changed = false;
-                                mode_changed |= ui
-                                    .add_enabled(
-                                        !self.running,
-                                        egui::RadioButton::new(
-                                            self.cfg.cover_mode == CoverMode::PdfImage,
-                                            "Incluir portada con imagen (pág. del PDF o propia)",
-                                        ),
-                                    )
-                                    .clicked()
-                                    .then(|| self.cfg.cover_mode = CoverMode::PdfImage)
-                                    .is_some();
-                                mode_changed |= ui
-                                    .add_enabled(
-                                        !self.running,
-                                        egui::RadioButton::new(
-                                            self.cfg.cover_mode == CoverMode::EditorialOnly,
-                                            "Portada editorial sin imagen (solo título y estadísticas)",
-                                        ),
-                                    )
-                                    .clicked()
-                                    .then(|| self.cfg.cover_mode = CoverMode::EditorialOnly)
-                                    .is_some();
-                                mode_changed |= ui
-                                    .add_enabled(
-                                        !self.running,
-                                        egui::RadioButton::new(
-                                            self.cfg.cover_mode == CoverMode::None,
-                                            "Sin portada (abrir directo en índice y capítulos)",
-                                        ),
-                                    )
-                                    .clicked()
-                                    .then(|| self.cfg.cover_mode = CoverMode::None)
-                                    .is_some();
-                                if mode_changed {
-                                    self.cfg.save();
-                                }
-
-                                if self.cfg.cover_mode == CoverMode::PdfImage {
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label("Página del PDF:");
-                                        let max_p = self
-                                            .pdf_info
-                                            .as_ref()
-                                            .map(|i| i.num_pages.max(1))
-                                            .unwrap_or(999);
-                                        let resp = ui.add_enabled(
-                                            !self.running && self.custom_cover_path.is_none(),
-                                            egui::DragValue::new(&mut self.cover_page)
-                                                .range(1..=max_p),
-                                        );
-                                        if resp.changed() && self.pdf_path.is_some() {
-                                            self.trigger_inspect();
+                                                if let Some(custom) = &self.custom_cover_path.clone() {
+                                                    let cname = custom
+                                                        .file_name()
+                                                        .and_then(|s| s.to_str())
+                                                        .unwrap_or("imagen");
+                                                    ui.label(RichText::new(cname).small().color(ui_kit::ACCENT));
+                                                    if ui_kit::ghost_button(ui, !self.running, "x")
+                                                        .on_hover_text("Volver a página del PDF")
+                                                        .clicked()
+                                                    {
+                                                        self.custom_cover_path = None;
+                                                        self.cover_error = None;
+                                                        self.trigger_inspect(false);
+                                                    }
+                                                } else if ui_kit::secondary_button(ui, !self.running, "Imagen propia...").clicked() {
+                                                    if let Some(img) = rfd::FileDialog::new()
+                                                        .set_title("Elegir imagen de portada")
+                                                        .add_filter("Imágenes", &["png", "jpg", "jpeg", "webp"])
+                                                        .pick_file()
+                                                    {
+                                                        match self.load_preview_texture(ctx, &img, true) {
+                                                            Ok(()) => {
+                                                                self.custom_cover_path = Some(img);
+                                                                self.cover_error = None;
+                                                            }
+                                                            Err(e) => {
+                                                                self.cover_error = Some(e);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            if let Some(err) = &self.cover_error {
+                                                ui.label(RichText::new(err).small().color(ui_kit::ERR));
+                                            }
+                                            ui.add_space(4.0);
                                         }
+
                                         if ui
                                             .add_enabled(
                                                 !self.running,
-                                                egui::Button::new("Imagen propia..."),
+                                                egui::Checkbox::new(&mut self.cfg.show_ecg_line, "Trazado ECG"),
                                             )
-                                            .clicked()
+                                            .changed()
                                         {
-                                            if let Some(img) = rfd::FileDialog::new()
-                                                .set_title("Elegir imagen de portada")
-                                                .add_filter("Imágenes", &["png", "jpg", "jpeg", "webp"])
-                                                .pick_file()
-                                            {
-                                                self.load_preview_texture(ctx, &img);
-                                                self.custom_cover_path = Some(img);
-                                            }
+                                            self.mark_cfg_dirty();
                                         }
-                                        if self.custom_cover_path.is_some()
-                                            && ui.button("Usar pág. PDF").clicked()
+                                    });
+
+                                    if self.cfg.cover_mode == CoverMode::PdfImage {
+                                        if let Some(tex) = &self.cover_texture {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                let sz = tex.size_vec2();
+                                                let scale = (68.0 / sz.x.max(1.0)).min(92.0 / sz.y.max(1.0));
+                                                egui::Frame::NONE
+                                                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .show(ui, |ui| {
+                                                        ui.add(egui::Image::new((tex.id(), sz * scale)).corner_radius(4.0));
+                                                    });
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        });
+
+                        cols[0].add_space(10.0);
+
+                        // Theme Card (4x2 visual mini-previews)
+                        ui_kit::card(&mut cols[0], |ui| {
+                            self.render_theme_grid(ui);
+                        });
+
+                        // ================= RIGHT COLUMN: MOTOR DE IA, GUÍAS Y OPCIONES =================
+                        ui_kit::card(&mut cols[1], |ui| {
+                            ui.horizontal(|ui| {
+                                ui_kit::section_title(ui, "Motor de IA");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if self.testing_connection {
+                                        ui.spinner();
+                                    } else if ui_kit::ghost_button(ui, !self.running, "Probar")
+                                        .on_hover_text("Probar conexión con el motor activo")
+                                        .clicked()
+                                    {
+                                        self.cfg.save();
+                                        self.testing_connection = true;
+                                        self.connection_status = None;
+                                        let cfg = self.cfg.clone();
+                                        let detected = self.resolved_detected_backend();
+                                        let tx = self.ui_tx.clone();
+                                        self.rt.spawn(async move {
+                                            let res = match LlmClient::new(cfg, detected) {
+                                                Ok(c) => c.test_connection().await,
+                                                Err(e) => Err(e),
+                                            };
+                                            let _ = tx.send(AsyncUiMsg::ConnectionTested(res));
+                                        });
+                                    }
+                                    if ui_kit::ghost_button(
+                                        ui,
+                                        !self.running && !self.detecting_ai,
+                                        "Reescanear",
+                                    )
+                                    .on_hover_text("Buscar herramientas de IA instaladas")
+                                    .clicked()
+                                    {
+                                        self.trigger_ai_detection();
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+
+                            // Compact 1-line status strip
+                            if self.detecting_ai {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Detectando IA...").small().color(ui_kit::TEXT_SECONDARY));
+                                });
+                                ui.add_space(4.0);
+                            } else if self.cfg.provider == ProviderKind::Auto {
+                                if let Some(active) = self.resolved_detected_backend() {
+                                    egui::Frame::NONE
+                                        .fill(ui_kit::OK_BG)
+                                        .stroke(Stroke::new(1.0, ui_kit::OK_BORDER))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui_kit::status_dot(ui, ui_kit::OK, true);
+                                                ui.label(
+                                                    RichText::new(&active.label)
+                                                        .strong()
+                                                        .small()
+                                                        .color(Color32::WHITE),
+                                                );
+                                                ui.label(
+                                                    RichText::new("· listo")
+                                                        .small()
+                                                        .color(ui_kit::OK),
+                                                );
+                                            });
+                                        })
+                                        .response
+                                        .on_hover_text(&active.detail);
+
+                                    if self.detection.backends.len() > 1 {
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (idx, b) in self.detection.backends.iter().enumerate() {
+                                                let sel = idx == self.selected_auto_idx;
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.running,
+                                                        egui::Button::new(RichText::new(&b.label).small())
+                                                            .selected(sel),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.selected_auto_idx = idx;
+                                                    self.connection_status = None;
+                                                }
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    egui::Frame::NONE
+                                        .fill(ui_kit::WARN_BG)
+                                        .stroke(Stroke::new(1.0, ui_kit::WARN_BORDER))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui_kit::status_dot(ui, ui_kit::WARN, false);
+                                                ui.label(
+                                                    RichText::new("Sin IA local detectada — elige un proveedor abajo")
+                                                        .small()
+                                                        .color(ui_kit::WARN),
+                                                );
+                                            });
+                                        })
+                                        .response
+                                        .on_hover_text("Instala Antigravity, Gemini CLI, Claude, Codex, Ollama o LM Studio, o usa una API Key");
+                                }
+                                ui.add_space(6.0);
+                            }
+
+                            // Provider selector
+                            let prev_prov = self.cfg.provider;
+                            ui.add_enabled_ui(!self.running, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Proveedor").small().color(ui_kit::TEXT_SECONDARY));
+                                    egui::ComboBox::from_id_salt("provider_combo")
+                                        .width((ui.available_width() - 8.0).max(160.0))
+                                        .selected_text(self.cfg.provider.short_label())
+                                        .show_ui(ui, |ui| {
+                                            for pk in [
+                                                ProviderKind::Auto,
+                                                ProviderKind::AntigravityCli,
+                                                ProviderKind::GeminiCli,
+                                                ProviderKind::ClaudeCli,
+                                                ProviderKind::CodexCli,
+                                                ProviderKind::Ollama,
+                                                ProviderKind::LmStudio,
+                                                ProviderKind::Gemini,
+                                                ProviderKind::OpenAiCompatible,
+                                            ] {
+                                                ui.selectable_value(&mut self.cfg.provider, pk, pk.short_label())
+                                                    .on_hover_text(pk.label());
+                                            }
+                                        });
+                                });
+                            });
+                            if self.cfg.provider != prev_prov {
+                                self.connection_status = None;
+                                self.mark_cfg_dirty();
+                            }
+
+                            // Provider-specific fields (strictly minimal)
+                            match self.cfg.provider {
+                                ProviderKind::Auto => {
+                                    if let Some(b) = self.resolved_detected_backend() {
+                                        if b.kind.is_cli() {
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("Modelo").small().color(ui_kit::TEXT_SECONDARY));
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.running,
+                                                        egui::TextEdit::singleline(&mut self.cfg.cli_model)
+                                                            .desired_width(f32::INFINITY)
+                                                            .hint_text("Por defecto"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.mark_cfg_dirty();
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                ProviderKind::AntigravityCli
+                                | ProviderKind::GeminiCli
+                                | ProviderKind::ClaudeCli
+                                | ProviderKind::CodexCli => {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if let Some(b) = self.detection.find_kind(self.cfg.provider) {
+                                            ui_kit::status_dot(ui, ui_kit::OK, false);
+                                            ui.label(RichText::new("Detectado").small().color(ui_kit::OK))
+                                                .on_hover_text(&b.detail);
+                                        } else {
+                                            ui_kit::status_dot(ui, ui_kit::WARN, false);
+                                            ui.label(RichText::new("No encontrado").small().color(ui_kit::WARN));
+                                        }
+                                        ui.add_space(8.0);
+                                        if ui
+                                            .add_enabled(
+                                                !self.running,
+                                                egui::TextEdit::singleline(&mut self.cfg.cli_model)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("Modelo (por defecto)"),
+                                            )
+                                            .changed()
                                         {
-                                            self.custom_cover_path = None;
-                                            self.trigger_inspect();
+                                            self.mark_cfg_dirty();
                                         }
                                     });
                                 }
+                                ProviderKind::LmStudio => {
+                                    ui.add_space(6.0);
+                                    egui::Grid::new("lm_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                                        ui.label(RichText::new("URL").small().color(ui_kit::TEXT_SECONDARY));
+                                        if ui
+                                            .add_enabled(
+                                                !self.running,
+                                                egui::TextEdit::singleline(&mut self.cfg.lmstudio_base_url)
+                                                    .desired_width(f32::INFINITY),
+                                            )
+                                            .changed()
+                                        {
+                                            self.mark_cfg_dirty();
+                                        }
+                                        ui.end_row();
 
-                                if self.cfg.cover_mode != CoverMode::None {
-                                    ui.add_space(4.0);
+                                        ui.label(RichText::new("Modelo").small().color(ui_kit::TEXT_SECONDARY));
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.running,
+                                                    egui::TextEdit::singleline(&mut self.cfg.lmstudio_model)
+                                                        .desired_width(160.0)
+                                                        .hint_text("Automático"),
+                                                )
+                                                .changed()
+                                            {
+                                                self.mark_cfg_dirty();
+                                            }
+                                            if ui_kit::secondary_button(ui, !self.running, "Detectar").clicked() {
+                                                let url = self.cfg.lmstudio_base_url.clone();
+                                                let tx = self.ui_tx.clone();
+                                                self.rt.spawn(async move {
+                                                    let _ = tx.send(AsyncUiMsg::LmStudioModels(
+                                                        LlmClient::list_lmstudio_models(&url).await,
+                                                    ));
+                                                });
+                                            }
+                                        });
+                                        ui.end_row();
+                                    });
+                                    if !self.lmstudio_models.is_empty() {
+                                        let mut picked = None;
+                                        ui.horizontal_wrapped(|ui| {
+                                            for m in &self.lmstudio_models {
+                                                if ui
+                                                    .add_enabled(!self.running, egui::Button::new(RichText::new(m).small()))
+                                                    .clicked()
+                                                {
+                                                    picked = Some(m.clone());
+                                                }
+                                            }
+                                        });
+                                        if let Some(m) = picked {
+                                            self.cfg.lmstudio_model = m;
+                                            self.mark_cfg_dirty();
+                                        }
+                                    }
+                                }
+                                ProviderKind::Ollama => {
+                                    ui.add_space(6.0);
+                                    egui::Grid::new("ol_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                                        ui.label(RichText::new("URL").small().color(ui_kit::TEXT_SECONDARY));
+                                        if ui
+                                            .add_enabled(
+                                                !self.running,
+                                                egui::TextEdit::singleline(&mut self.cfg.ollama_base_url)
+                                                    .desired_width(f32::INFINITY),
+                                            )
+                                            .changed()
+                                        {
+                                            self.mark_cfg_dirty();
+                                        }
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("Modelo").small().color(ui_kit::TEXT_SECONDARY));
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.running,
+                                                    egui::TextEdit::singleline(&mut self.cfg.ollama_model)
+                                                        .desired_width(160.0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.mark_cfg_dirty();
+                                            }
+                                            if ui_kit::secondary_button(ui, !self.running, "Detectar").clicked() {
+                                                let url = self.cfg.ollama_base_url.clone();
+                                                let tx = self.ui_tx.clone();
+                                                self.rt.spawn(async move {
+                                                    let _ = tx.send(AsyncUiMsg::OllamaModels(
+                                                        LlmClient::list_ollama_models(&url).await,
+                                                    ));
+                                                });
+                                            }
+                                        });
+                                        ui.end_row();
+                                    });
+                                    if !self.ollama_models.is_empty() {
+                                        let mut picked = None;
+                                        ui.horizontal_wrapped(|ui| {
+                                            for m in &self.ollama_models {
+                                                if ui
+                                                    .add_enabled(!self.running, egui::Button::new(RichText::new(m).small()))
+                                                    .clicked()
+                                                {
+                                                    picked = Some(m.clone());
+                                                }
+                                            }
+                                        });
+                                        if let Some(m) = picked {
+                                            self.cfg.ollama_model = m;
+                                            self.mark_cfg_dirty();
+                                        }
+                                    }
+                                }
+                                ProviderKind::Gemini => {
+                                    ui.add_space(6.0);
+                                    egui::Grid::new("gem_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                                        ui.label(RichText::new("API Key").small().color(ui_kit::TEXT_SECONDARY));
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.running,
+                                                    egui::TextEdit::singleline(&mut self.cfg.gemini_api_key)
+                                                        .password(!self.show_api_key)
+                                                        .desired_width(185.0)
+                                                        .hint_text("AIza... o $GEMINI_API_KEY"),
+                                                )
+                                                .changed()
+                                            {
+                                                self.mark_cfg_dirty();
+                                            }
+                                            ui.checkbox(&mut self.show_api_key, "Ver");
+                                        });
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("Modelo").small().color(ui_kit::TEXT_SECONDARY));
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.running,
+                                                    egui::TextEdit::singleline(&mut self.cfg.gemini_model)
+                                                        .desired_width(150.0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.mark_cfg_dirty();
+                                            }
+                                            if ui_kit::ghost_button(ui, !self.running, "2.5-flash").clicked() {
+                                                self.cfg.gemini_model = "gemini-2.5-flash".to_string();
+                                                self.mark_cfg_dirty();
+                                            }
+                                            if ui_kit::ghost_button(ui, !self.running, "2.5-pro").clicked() {
+                                                self.cfg.gemini_model = "gemini-2.5-pro".to_string();
+                                                self.mark_cfg_dirty();
+                                            }
+                                        });
+                                        ui.end_row();
+                                    });
                                     if ui
                                         .add_enabled(
                                             !self.running,
-                                            egui::Checkbox::new(
-                                                &mut self.cfg.show_ecg_line,
-                                                "Mostrar trazado ECG decorativo en portada",
-                                            ),
+                                            egui::Checkbox::new(&mut self.cfg.remember_api_keys, "Guardar clave localmente"),
                                         )
                                         .changed()
                                     {
-                                        self.cfg.save();
+                                        self.mark_cfg_dirty();
                                     }
                                 }
-                            });
-
-                            // Cover thumbnail preview
-                            if self.cfg.cover_mode == CoverMode::PdfImage {
-                                if let Some(tex) = &self.cover_texture {
-                                    let sz = tex.size_vec2();
-                                    let scale = (115.0 / sz.x.max(1.0)).min(155.0 / sz.y.max(1.0));
-                                    ui.add(egui::Image::new((tex.id(), sz * scale)).corner_radius(4.0));
-                                }
-                            }
-                        });
-                    });
-
-                    cols[0].add_space(8.0);
-
-                    // Themes section
-                    cols[0].group(|ui| {
-                        self.render_theme_selector(ui);
-                    });
-
-                    // ================= RIGHT COLUMN: PROVIDER, GUIDELINES, LOGS =================
-                    cols[1].group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("3. Motor de traducción (IA)").strong().size(14.5));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(!self.running && !self.detecting_ai, egui::Button::new("🔄 Reescanear").small())
-                                    .clicked()
-                                {
-                                    self.trigger_ai_detection();
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-
-                        if self.detecting_ai {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new("Buscando IA instalada en tu computadora...").small());
-                            });
-                            ui.add_space(4.0);
-                        } else if self.cfg.provider == ProviderKind::Auto {
-                            if let Some(active) = self.resolved_detected_backend() {
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgb(18, 66, 48))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::same(9))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!("✓ IA lista automáticamente: {}", active.label))
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        );
-                                        ui.label(
-                                            RichText::new(&active.detail)
-                                                .small()
-                                                .color(Color32::from_rgb(190, 240, 215)),
-                                        );
-                                        ui.label(
-                                            RichText::new("Solo selecciona tu PDF y pulsa «Traducir y generar HTML».")
-                                                .small()
-                                                .color(Color32::from_rgb(220, 250, 235)),
-                                        );
-                                    });
-
-                                if self.detection.backends.len() > 1 {
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new("También detectadas:").small());
-                                        for (idx, b) in self.detection.backends.iter().enumerate() {
-                                            let is_sel = idx == self.selected_auto_idx;
-                                            if ui
-                                                .selectable_label(is_sel, RichText::new(&b.label).small())
-                                                .clicked()
-                                                && !self.running
-                                            {
-                                                self.selected_auto_idx = idx;
-                                                self.connection_status = None;
-                                            }
-                                        }
-                                    });
-                                }
-                            } else {
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgb(76, 56, 18))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::same(9))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("No se detectó una IA ya iniciada en esta PC")
-                                                .strong()
-                                                .color(Color32::from_rgb(255, 235, 180)),
-                                        );
-                                        ui.label(
-                                            RichText::new("Puedes usar Antigravity (agy), Gemini CLI, Claude CLI, Codex CLI, Ollama o LM Studio sin API Key, o elegir Gemini API / OpenAI abajo.")
-                                                .small()
-                                                .color(Color32::from_rgb(245, 225, 175)),
-                                        );
-                                    });
-                            }
-                            ui.add_space(6.0);
-                        }
-
-                        let prev_prov = self.cfg.provider;
-                        egui::ComboBox::from_label("Modo / Proveedor")
-                            .width((ui.available_width() - 120.0).max(160.0))
-                            .selected_text(self.cfg.provider.label())
-                            .show_ui(ui, |ui| {
-                                for pk in [
-                                    ProviderKind::Auto,
-                                    ProviderKind::AntigravityCli,
-                                    ProviderKind::GeminiCli,
-                                    ProviderKind::ClaudeCli,
-                                    ProviderKind::CodexCli,
-                                    ProviderKind::Ollama,
-                                    ProviderKind::LmStudio,
-                                    ProviderKind::Gemini,
-                                    ProviderKind::OpenAiCompatible,
-                                ] {
-                                    ui.selectable_value(&mut self.cfg.provider, pk, pk.label());
-                                }
-                            });
-                        if self.cfg.provider != prev_prov {
-                            self.connection_status = None;
-                            self.cfg.save();
-                        }
-
-                        ui.add_space(6.0);
-                        match self.cfg.provider {
-                            ProviderKind::Auto => {
-                                if let Some(b) = self.resolved_detected_backend() {
-                                    if b.kind.is_cli() {
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new("Modelo opcional:").small());
-                                            ui.add_enabled(
+                                ProviderKind::OpenAiCompatible => {
+                                    ui.add_space(6.0);
+                                    egui::Grid::new("oai_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                                        ui.label(RichText::new("URL").small().color(ui_kit::TEXT_SECONDARY));
+                                        if ui
+                                            .add_enabled(
                                                 !self.running,
-                                                egui::TextEdit::singleline(&mut self.cfg.cli_model)
-                                                    .desired_width(180.0)
-                                                    .hint_text("Vacío = por defecto"),
-                                            );
+                                                egui::TextEdit::singleline(&mut self.cfg.openai_base_url)
+                                                    .desired_width(f32::INFINITY),
+                                            )
+                                            .changed()
+                                        {
+                                            self.mark_cfg_dirty();
+                                        }
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("API Key").small().color(ui_kit::TEXT_SECONDARY));
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.running,
+                                                    egui::TextEdit::singleline(&mut self.cfg.openai_api_key)
+                                                        .password(!self.show_api_key)
+                                                        .desired_width(185.0)
+                                                        .hint_text("sk-..."),
+                                                )
+                                                .changed()
+                                            {
+                                                self.mark_cfg_dirty();
+                                            }
+                                            ui.checkbox(&mut self.show_api_key, "Ver");
                                         });
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("Modelo").small().color(ui_kit::TEXT_SECONDARY));
+                                        if ui
+                                            .add_enabled(
+                                                !self.running,
+                                                egui::TextEdit::singleline(&mut self.cfg.openai_model)
+                                                    .desired_width(f32::INFINITY),
+                                            )
+                                            .changed()
+                                        {
+                                            self.mark_cfg_dirty();
+                                        }
+                                        ui.end_row();
+                                    });
+                                    if ui
+                                        .add_enabled(
+                                            !self.running,
+                                            egui::Checkbox::new(&mut self.cfg.remember_api_keys, "Guardar clave localmente"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.mark_cfg_dirty();
                                     }
                                 }
                             }
-                            ProviderKind::AntigravityCli
-                            | ProviderKind::GeminiCli
-                            | ProviderKind::ClaudeCli
-                            | ProviderKind::CodexCli => {
-                                if let Some(b) = self.detection.find_kind(self.cfg.provider) {
-                                    ui.label(
-                                        RichText::new(format!("✓ Detectado: {}", b.detail))
-                                            .small()
-                                            .color(Color32::from_rgb(34, 150, 90)),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new("⚠ Comando no encontrado en el sistema. Instálalo o elige otro proveedor.")
-                                            .small()
-                                            .color(Color32::from_rgb(220, 140, 50)),
-                                    );
-                                }
+
+                            if let Some((ok, msg)) = &self.connection_status {
+                                ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    ui.label("Modelo (opcional):");
-                                    ui.add_enabled(
-                                        !self.running,
-                                        egui::TextEdit::singleline(&mut self.cfg.cli_model)
-                                            .desired_width(210.0)
-                                            .hint_text("Vacío = modelo por defecto"),
+                                    if *ok {
+                                        ui_kit::icon_check(ui, ui_kit::OK);
+                                    } else {
+                                        ui_kit::icon_cross(ui, ui_kit::ERR);
+                                    }
+                                    ui.label(
+                                        RichText::new(msg)
+                                            .small()
+                                            .color(if *ok { ui_kit::OK } else { ui_kit::ERR }),
                                     );
                                 });
-                            }
-                            ProviderKind::LmStudio => {
-                                egui::Grid::new("lmstudio_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                                    ui.label("URL LM Studio:");
-                                    ui.add_enabled(
-                                        !self.running,
-                                        egui::TextEdit::singleline(&mut self.cfg.lmstudio_base_url)
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Modelo:");
-                                    ui.horizontal(|ui| {
-                                        ui.add_enabled(
-                                            !self.running,
-                                            egui::TextEdit::singleline(&mut self.cfg.lmstudio_model)
-                                                .desired_width(180.0)
-                                                .hint_text("Vacío = modelo cargado"),
-                                        );
-                                        if ui.button("Detectar modelos").clicked() {
-                                            let url = self.cfg.lmstudio_base_url.clone();
-                                            let tx = self.ui_tx.clone();
-                                            self.rt.spawn(async move {
-                                                let res = LlmClient::list_lmstudio_models(&url).await;
-                                                let _ = tx.send(AsyncUiMsg::LmStudioModels(res));
-                                            });
-                                        }
-                                    });
-                                    ui.end_row();
-                                });
-                                if !self.lmstudio_models.is_empty() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new("Cargados:").small());
-                                        for m in &self.lmstudio_models {
-                                            if ui.small_button(m).clicked() {
-                                                self.cfg.lmstudio_model = m.clone();
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                            ProviderKind::Gemini => {
-                                egui::Grid::new("gemini_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                                    ui.label("API Key:");
-                                    ui.horizontal(|ui| {
-                                        ui.add_enabled(
-                                            !self.running,
-                                            egui::TextEdit::singleline(&mut self.cfg.gemini_api_key)
-                                                .password(!self.show_api_key)
-                                                .desired_width(220.0)
-                                                .hint_text("AIza... (o $GEMINI_API_KEY)"),
-                                        );
-                                        ui.checkbox(&mut self.show_api_key, "Ver");
-                                    });
-                                    ui.end_row();
-
-                                    ui.label("Modelo:");
-                                    ui.horizontal(|ui| {
-                                        ui.add_enabled(
-                                            !self.running,
-                                            egui::TextEdit::singleline(&mut self.cfg.gemini_model)
-                                                .desired_width(180.0),
-                                        );
-                                        if ui.small_button("2.5-flash").clicked() {
-                                            self.cfg.gemini_model = "gemini-2.5-flash".to_string();
-                                        }
-                                        if ui.small_button("2.5-pro").clicked() {
-                                            self.cfg.gemini_model = "gemini-2.5-pro".to_string();
-                                        }
-                                    });
-                                    ui.end_row();
-                                });
-                            }
-                            ProviderKind::OpenAiCompatible => {
-                                egui::Grid::new("openai_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                                    ui.label("URL Base:");
-                                    ui.add_enabled(
-                                        !self.running,
-                                        egui::TextEdit::singleline(&mut self.cfg.openai_base_url)
-                                            .desired_width(f32::INFINITY)
-                                            .hint_text("https://api.openai.com/v1"),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("API Key:");
-                                    ui.horizontal(|ui| {
-                                        ui.add_enabled(
-                                            !self.running,
-                                            egui::TextEdit::singleline(&mut self.cfg.openai_api_key)
-                                                .password(!self.show_api_key)
-                                                .desired_width(220.0)
-                                                .hint_text("sk-... (o $OPENAI_API_KEY)"),
-                                        );
-                                        ui.checkbox(&mut self.show_api_key, "Ver");
-                                    });
-                                    ui.end_row();
-
-                                    ui.label("Modelo:");
-                                    ui.add_enabled(
-                                        !self.running,
-                                        egui::TextEdit::singleline(&mut self.cfg.openai_model)
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                    ui.end_row();
-                                });
-                            }
-                            ProviderKind::Ollama => {
-                                egui::Grid::new("ollama_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                                    ui.label("URL Ollama:");
-                                    ui.add_enabled(
-                                        !self.running,
-                                        egui::TextEdit::singleline(&mut self.cfg.ollama_base_url)
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Modelo:");
-                                    ui.horizontal(|ui| {
-                                        ui.add_enabled(
-                                            !self.running,
-                                            egui::TextEdit::singleline(&mut self.cfg.ollama_model)
-                                                .desired_width(180.0),
-                                        );
-                                        if ui.button("Detectar modelos").clicked() {
-                                            let url = self.cfg.ollama_base_url.clone();
-                                            let tx = self.ui_tx.clone();
-                                            self.rt.spawn(async move {
-                                                let res = LlmClient::list_ollama_models(&url).await;
-                                                let _ = tx.send(AsyncUiMsg::OllamaModels(res));
-                                            });
-                                        }
-                                    });
-                                    ui.end_row();
-                                });
-                                if !self.ollama_models.is_empty() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new("Instalados:").small());
-                                        for m in &self.ollama_models {
-                                            if ui.small_button(m).clicked() {
-                                                self.cfg.ollama_model = m.clone();
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                        }
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(!self.running && !self.testing_connection, egui::Button::new("🔌 Probar conexión"))
-                                .clicked()
-                            {
-                                self.cfg.save();
-                                self.testing_connection = true;
-                                self.connection_status = None;
-                                let cfg = self.cfg.clone();
-                                let detected = self.resolved_detected_backend();
-                                let tx = self.ui_tx.clone();
-                                self.rt.spawn(async move {
-                                    let res = match LlmClient::new(cfg, detected) {
-                                        Ok(c) => c.test_connection().await,
-                                        Err(e) => Err(e),
-                                    };
-                                    let _ = tx.send(AsyncUiMsg::ConnectionTested(res));
-                                });
-                            }
-                            if matches!(self.cfg.provider, ProviderKind::Gemini | ProviderKind::OpenAiCompatible)
-                                && ui
-                                    .checkbox(&mut self.cfg.remember_api_keys, "Recordar claves localmente")
-                                    .changed()
-                            {
-                                self.cfg.save();
                             }
                         });
-                        if self.testing_connection {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Probando conexión...");
-                            });
-                        }
-                        if let Some((ok, msg)) = &self.connection_status {
-                            ui.label(
-                                RichText::new(msg).small().color(if *ok {
-                                    Color32::from_rgb(34, 150, 90)
-                                } else {
-                                    Color32::from_rgb(220, 70, 70)
-                                }),
-                            );
-                        }
-                    });
 
-                    cols[1].add_space(8.0);
+                        cols[1].add_space(10.0);
 
-                    // Guidelines & advanced options
-                    cols[1].group(|ui| {
-                        ui.label(RichText::new("4. Guías clínicas y opciones").strong().size(14.5));
-                        ui.add_space(4.0);
-                        if ui
-                            .add_enabled(
-                                !self.running,
-                                egui::Checkbox::new(
-                                    &mut self.cfg.include_guidelines,
-                                    "Incluir actualización de guías clínicas vigentes (ESC / AHA / ACC / etc.)",
-                                ),
-                            )
-                            .changed()
-                        {
-                            self.cfg.save();
-                        }
+                        // Guidelines & Advanced Card
+                        ui_kit::card(&mut cols[1], |ui| {
+                            ui_kit::section_title(ui, "Opciones");
+                            ui.add_space(6.0);
 
-                        if self.cfg.include_guidelines {
-                            if self.cfg.provider == ProviderKind::Gemini {
-                                ui.add_enabled(
+                            if ui
+                                .add_enabled(
                                     !self.running,
                                     egui::Checkbox::new(
-                                        &mut self.cfg.gemini_use_search_grounding,
-                                        "Usar búsqueda web de Google (Grounding) al verificar guías",
+                                        &mut self.cfg.include_guidelines,
+                                        "Actualizar guías clínicas vigentes",
                                     ),
-                                );
+                                )
+                                .on_hover_text("Añade sección de recomendaciones ESC / AHA / ACC / EHRA al final de cada capítulo")
+                                .changed()
+                            {
+                                self.mark_cfg_dirty();
                             }
-                            ui.horizontal(|ui| {
+
+                            if self.cfg.include_guidelines {
+                                ui.indent("guias_indent", |ui| {
+                                    ui.horizontal(|ui| {
+                                        if let Some(gp) = &self.custom_guidelines_path.clone() {
+                                            let gname = gp
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("guias.md");
+                                            ui.label(RichText::new(gname).small().color(ui_kit::ACCENT));
+                                            if ui_kit::ghost_button(ui, !self.running, "x").clicked() {
+                                                self.custom_guidelines_path = None;
+                                            }
+                                        } else if ui_kit::secondary_button(ui, !self.running, "Cargar .md propio...").clicked() {
+                                            if let Some(p) = rfd::FileDialog::new()
+                                                .set_title("Seleccionar archivo de guías")
+                                                .add_filter("Markdown / Texto", &["md", "txt"])
+                                                .pick_file()
+                                            {
+                                                self.custom_guidelines_path = Some(p);
+                                            }
+                                        }
+
+                                        if self.cfg.provider == ProviderKind::Gemini {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.running,
+                                                    egui::Checkbox::new(
+                                                        &mut self.cfg.gemini_use_search_grounding,
+                                                        "Búsqueda web",
+                                                    ),
+                                                )
+                                                .changed()
+                                            {
+                                                self.mark_cfg_dirty();
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+
+                            let comp_short = match self.cfg.compression {
+                                ImageCompression::WebpHybrid90 => "WebP 90",
+                                ImageCompression::WebpLossless => "WebP lossless",
+                                ImageCompression::PngOriginal => "PNG",
+                            };
+                            let adv_summary = format!(
+                                "Avanzado  ·  {comp_short} · {} DPI · {} hilos",
+                                self.cfg.dpi, self.cfg.concurrency
+                            );
+                            egui::CollapsingHeader::new(
+                                RichText::new(adv_summary).small().color(ui_kit::TEXT_SECONDARY),
+                            )
+                            .id_salt("adv_collapse")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                egui::Grid::new("adv_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                                    ui.label(RichText::new("Capítulos").small().color(ui_kit::TEXT_SECONDARY));
+                                    ui.add_enabled(
+                                        !self.running,
+                                        egui::TextEdit::singleline(&mut self.chapter_range_expr)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Todos (o ej. 1-3, 5)"),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("Concurrencia").small().color(ui_kit::TEXT_SECONDARY));
+                                    if ui
+                                        .add_enabled(
+                                            !self.running,
+                                            egui::Slider::new(&mut self.cfg.concurrency, 1..=6),
+                                        )
+                                        .changed()
+                                    {
+                                        self.mark_cfg_dirty();
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("Figuras (DPI)").small().color(ui_kit::TEXT_SECONDARY));
+                                    if ui
+                                        .add_enabled(
+                                            !self.running,
+                                            egui::Slider::new(&mut self.cfg.dpi, 150..=300),
+                                        )
+                                        .changed()
+                                    {
+                                        self.mark_cfg_dirty();
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("Imágenes").small().color(ui_kit::TEXT_SECONDARY));
+                                    let prev_comp = self.cfg.compression;
+                                    ui.add_enabled_ui(!self.running, |ui| {
+                                        egui::ComboBox::from_id_salt("img_comp_combo")
+                                            .selected_text(match self.cfg.compression {
+                                                ImageCompression::WebpHybrid90 => "WebP híbrido 90",
+                                                ImageCompression::WebpLossless => "WebP sin pérdida",
+                                                ImageCompression::PngOriginal => "PNG original",
+                                            })
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut self.cfg.compression,
+                                                    ImageCompression::WebpHybrid90,
+                                                    "WebP híbrido 90",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut self.cfg.compression,
+                                                    ImageCompression::WebpLossless,
+                                                    "WebP sin pérdida",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut self.cfg.compression,
+                                                    ImageCompression::PngOriginal,
+                                                    "PNG original",
+                                                );
+                                            });
+                                    });
+                                    if self.cfg.compression != prev_comp {
+                                        self.mark_cfg_dirty();
+                                    }
+                                    ui.end_row();
+                                });
+
+                                ui.add_space(4.0);
                                 if ui
                                     .add_enabled(
                                         !self.running,
-                                        egui::Button::new("Cargar guias_actualizadas.md propio..."),
+                                        egui::Checkbox::new(
+                                            &mut self.cfg.resume_existing,
+                                            "Reanudar progreso previo",
+                                        ),
                                     )
-                                    .clicked()
+                                    .changed()
                                 {
-                                    if let Some(p) = rfd::FileDialog::new()
-                                        .set_title("Seleccionar archivo Markdown de guías")
-                                        .add_filter("Markdown / Texto", &["md", "txt"])
-                                        .pick_file()
-                                    {
-                                        self.custom_guidelines_path = Some(p);
-                                    }
-                                }
-                                if let Some(gp) = &self.custom_guidelines_path {
-                                    ui.label(
-                                        RichText::new(
-                                            gp.file_name()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or("guias.md"),
-                                        )
-                                        .small(),
-                                    );
-                                    if ui.small_button("✕").clicked() {
-                                        self.custom_guidelines_path = None;
-                                    }
-                                }
-                            });
-                        }
-
-                        ui.add_space(6.0);
-                        ui.collapsing("⚙ Opciones avanzadas", |ui| {
-                            self.show_advanced = true;
-                            egui::Grid::new("adv_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                                ui.label("Capítulos (vacío = todos):");
-                                ui.add_enabled(
-                                    !self.running,
-                                    egui::TextEdit::singleline(&mut self.chapter_range_expr)
-                                        .hint_text("Ej. 1-3, 5"),
-                                );
-                                ui.end_row();
-
-                                ui.label("Concurrencia (hilos API):");
-                                ui.add_enabled(
-                                    !self.running,
-                                    egui::Slider::new(&mut self.cfg.concurrency, 1..=6),
-                                );
-                                ui.end_row();
-
-                                ui.label("Resolución figuras (DPI):");
-                                ui.add_enabled(
-                                    !self.running,
-                                    egui::Slider::new(&mut self.cfg.dpi, 150..=300),
-                                );
-                                ui.end_row();
-
-                                ui.label("Compresión de imágenes:");
-                                egui::ComboBox::from_id_salt("img_comp_combo")
-                                    .selected_text(match self.cfg.compression {
-                                        ImageCompression::WebpHybrid90 => "WebP híbrido q=90 (Recomendado)",
-                                        ImageCompression::WebpLossless => "WebP sin pérdida",
-                                        ImageCompression::PngOriginal => "PNG original (mayor tamaño)",
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.cfg.compression,
-                                            ImageCompression::WebpHybrid90,
-                                            "WebP híbrido q=90 (Recomendado)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.cfg.compression,
-                                            ImageCompression::WebpLossless,
-                                            "WebP sin pérdida",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.cfg.compression,
-                                            ImageCompression::PngOriginal,
-                                            "PNG original (mayor tamaño)",
-                                        );
-                                    });
-                                ui.end_row();
-                            });
-
-                            ui.checkbox(
-                                &mut self.cfg.resume_existing,
-                                "Reanudar progreso guardado si el PDF ya se empezó a traducir",
-                            );
-                        });
-                    });
-
-                    cols[1].add_space(8.0);
-
-                    // Live log panel
-                    cols[1].group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Registro del proceso").strong().size(13.5));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if !self.logs.is_empty() && !self.running && ui.small_button("Limpiar").clicked() {
-                                    self.logs.clear();
+                                    self.mark_cfg_dirty();
                                 }
                             });
                         });
-                        egui::ScrollArea::vertical()
-                            .id_salt("log_scroll")
-                            .max_height(220.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                if self.logs.is_empty() {
-                                    ui.label(
-                                        RichText::new("Selecciona un PDF, elige portada y tema, configura tu proveedor de IA y pulsa «Traducir y generar HTML».")
-                                            .small()
-                                            .color(Color32::GRAY),
-                                    );
-                                } else {
-                                    for line in &self.logs {
-                                        ui.label(RichText::new(line).monospace().size(11.0));
-                                    }
-                                }
-                            });
                     });
                 });
             });
-        });
 
         self.render_progress_window(ctx);
+        self.render_about_window(ctx);
     }
 }
 
@@ -1822,7 +2487,10 @@ fn main() -> eframe::Result<()> {
                 println!("scripts_dir={}", p.scripts_dir.display());
                 println!("plantilla_dir={}", p.plantilla_dir.display());
                 let out = std::process::Command::new(&p.python_bin)
-                    .args(["-c", "import fitz, PIL, numpy; print('OK', fitz.__version__, PIL.__version__, numpy.__version__)"])
+                    .args([
+                        "-c",
+                        "import fitz, PIL, numpy; print('OK', fitz.__version__, PIL.__version__, numpy.__version__)",
+                    ])
                     .output();
                 match out {
                     Ok(o) if o.status.success() => {
@@ -1854,8 +2522,8 @@ fn main() -> eframe::Result<()> {
     let window_title = format!("Traductor PDF a HTML v{APP_VERSION}");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([880.0, 620.0])
+            .with_inner_size([1060.0, 695.0])
+            .with_min_inner_size([860.0, 580.0])
             .with_title(&window_title),
         ..Default::default()
     };

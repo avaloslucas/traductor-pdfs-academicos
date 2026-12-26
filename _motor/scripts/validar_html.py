@@ -50,7 +50,7 @@ def validate_chapter(cnum: int):
 
     # Check figures
     expected_figs = manifest.get("figures", [])
-    html_imgs = re.findall(r'src="(\.\./assets/img/[^"]+)"', html)
+    html_imgs = [m[1] for m in re.findall(r'src=(["\'])(\.\./assets/img/[^"\']+)\1', html)]
     html_img_set = set(html_imgs)
     missing_refs = []
     missing_files = []
@@ -78,13 +78,17 @@ def validate_chapter(cnum: int):
             warnings.append(f"Tabla {t['id']} no detectada en HTML")
 
     # Check leftover placeholders
-    for pat in [r"\[\[FIGURA:", r"\[\[TABLA:", r"\[\[PAGINA_PDF:", r"TODO:", r"Lorem ipsum"]:
+    for pat in [r"\[\[FIGURA:", r"\[\[TABLA:", r"\[\[PAGINA_PDF:", r"\[\[RANGO_PDF:", r"TODO:", r"Lorem ipsum"]:
         if re.search(pat, html):
             errors.append(f"Placeholder sin resolver detectado: {pat}")
 
-    # Check word ratio (body without references)
-    body_only = re.split(r'<section[^>]*class="referencias"', html)[0]
-    body_words_es = len(strip_tags(body_only).split())
+    # Check word ratio (only inside <article>, excluding references/guidelines/outline chrome)
+    art_m = re.search(r"<article\b[^>]*>(.*?)</article>", html, re.S | re.I)
+    art_body = art_m.group(1) if art_m else html
+    art_body = re.split(r'<section[^>]*class="[^"]*referencias[^"]*"', art_body, flags=re.I)[0]
+    art_body = re.sub(r'<section[^>]*class="[^"]*actualizacion-guias[^"]*"[^>]*>.*?</section>', "", art_body, flags=re.S | re.I)
+    art_body = re.sub(r'<nav[^>]*class="[^"]*cap-esquema[^"]*"[^>]*>.*?</nav>', "", art_body, flags=re.S | re.I)
+    body_words_es = len(strip_tags(art_body).split())
     body_words_en = manifest.get("word_count_body_en", 0)
     ratio = (body_words_es / body_words_en) if body_words_en > 0 else 1.0
     if body_words_en > 500 and ratio < 0.72:
@@ -121,8 +125,8 @@ def validate_chapter(cnum: int):
                 warnings.append(f"Imagen muy pequeña/diminuta ({w}x{ht}px, {sz_kb:.1f} KB): {rel}")
             elif ar > 6.5 or ar < 0.15:
                 warnings.append(f"Posible recorte de franja extrema (ar={ar:.1f}, {w}x{ht}px): {rel}")
-    except Exception:
-        pass
+    except Exception as exc:
+        warnings.append(f"No se pudo inspeccionar calidad de imágenes: {exc}")
 
     status = "FAIL" if errors else ("WARN" if warnings else "PASS")
     return {

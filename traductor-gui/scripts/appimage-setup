@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# appimage-setup: Instala, actualiza desde GitHub Releases y desinstala archivos .AppImage
+# - Instala los .AppImage en $HOME/AppImages/ (o $APPIMAGE_DIR)
+# - Crea entradas .desktop en ~/.local/share/applications/appimage-setup-<slug>.desktop
+# - Extrae e instala el icono en ~/.local/share/icons/appimage-setup/
+# - Al actualizar reemplaza y limpia versiones .AppImage anteriores de la misma app
+
+APPIMAGE_DIR="${APPIMAGE_DIR:-$HOME/AppImages}"
+XDG_DATA_HOME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+APPS_DIR="$XDG_DATA_HOME_DIR/applications"
+ICONS_DIR="$XDG_DATA_HOME_DIR/icons/appimage-setup"
+DESKTOP_PREFIX="appimage-setup-"
+
+TMP_DIR=""
+cleanup() {
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT
+
+usage() {
+  cat <<EOF
+Uso:
+  appimage-setup --install <archivo.AppImage> [--move] [--name <Nombre>]
+  appimage-setup --install-github <usuario/repo> [--name <Nombre>]
+  appimage-setup --update <usuario/repo> [--name <Nombre>]
+  appimage-setup --uninstall [nombre | slug]
+  appimage-setup --list
+  appimage-setup --help
+
+Opciones:
+  --install <ruta>              Instala un .AppImage local en $APPIMAGE_DIR y el menú del sistema.
+  --move, -m                    Con --install, mueve el .AppImage en lugar de copiarlo.
+  --name <Nombre>               Fuerza un nombre limpio en el menú del sistema.
+  --install-github <user/repo>  Descarga el último release .AppImage desde GitHub e instala.
+  --update <user/repo>          Comprueba/descarga el último release desde GitHub y actualiza
+                                reemplazando versiones .AppImage anteriores de la app.
+  --uninstall [objetivo]        Elimina la entrada del menú, icono y .AppImage instalada.
+  --list, -l                    Lista los AppImages instalados por appimage-setup.
+  --help, -h                    Muestra esta ayuda.
+
+Ejemplos:
+  appimage-setup --install ./Traductor_PDF_a_HTML-v1.5.0-x86_64.AppImage
+  appimage-setup --update usuario/traductor-pdf-a-html --name "Traductor PDF a HTML"
+  appimage-setup --uninstall "Traductor PDF a HTML"
+EOF
+}
+
+die() { echo "[appimage-setup] ERROR: $*" >&2; exit 1; }
+info() { echo "[appimage-setup] $*"; }
+warn() { echo "[appimage-setup] AVISO: $*" >&2; }
+
+to_lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+slugify() {
+  local s
+  s="$(to_lower "$1" | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
+  printf '%s' "${s:-appimage}"
+}
+
+strip_appimage_ext() {
+  printf '%s' "$1" | sed -E 's/\.[aA][pP][pP][iI][mM][aA][gG][eE]$//'
+}
+
+clean_app_name() {
+  local name prev="" lower_name="" match_len=0
+  name="$(strip_appimage_ext "$1")"
+  while [[ "$name" != "$prev" ]]; do
+    prev="$name"
+    name="$(printf '%s' "$name" | sed -E 's/[[:space:]._-]+$//')"
+    lower_name="$(to_lower "$name")"
+    if [[ "$lower_name" =~ ^(.+)[[:space:]._-]+(amd64|amd|x86_64|x86-64|x86|x64|i386|i686|arm64|aarch64|linux|gnu|portable|release|stable|latest)$ ]]; then
+      match_len="${#BASH_REMATCH[1]}"
+      name="${name:0:$match_len}"
+      continue
+    fi
+    if [[ "$lower_name" =~ ^(.+)[[:space:]_-]+(v?[0-9]+(\.[0-9]+)*([+~-][0-9a-z]+)?)$ ]]; then
+      match_len="${#BASH_REMATCH[1]}"
+      name="${name:0:$match_len}"
+      continue
+    fi
+  done
+  name="$(printf '%s' "$name" | sed -E 's/_/ /g; s/[[:space:]]+/ /g; s/^[[:space:]-]+//; s/[[:space:]-]+$//')"
+  printf '%s' "${name:-$(strip_appimage_ext "$1")}"
+}
+
+desktop_get_key() {
+  awk -v k="$2" '
+    /^\[Desktop Entry\]/ { in_entry=1; next }
+    /^\[/ { in_entry=0 }
+    in_entry && index($0, k "=") == 1 {
+      val = substr($0, length(k) + 2)
+      sub(/\r$/, "", val)
+      print val
+      exit
+    }
+  ' "$1"
+}
+
+refresh_desktop_caches() {
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+  if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d "$XDG_DATA_HOME_DIR/icons/hicolor" ]]; then
+    gtk-update-icon-cache -q -t "$XDG_DATA_HOME_DIR/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+}
+
+extract_assets() {
+  local appimage="$1" workdir="$2"
+  local root="$workdir/squashfs-root"
+  mkdir -p "$root"
+
+  local offset=""
+  if command -v unsquashfs >/dev/null 2>&1; then
+    offset="$(APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --appimage-offset 2>/dev/null | tr -d '[:space:]' || true)"
+  fi
+
+  if [[ "$offset" =~ ^[0-9]+$ ]] && (( offset > 0 )); then
+    local list_file="$workdir/files.list" rel_list="$workdir/rel.list"
+    if unsquashfs -o "$offset" -l "$appimage" > "$list_file" 2>/dev/null; then
+      sed -n 's|^squashfs-root/||p' "$list_file" > "$rel_list"
+      local desktop_rel icon_rel
+      desktop_rel="$(grep -E '^[^/]+\.desktop$' "$rel_list" | head -n 1 || true)"
+      [[ -z "$desktop_rel" ]] && desktop_rel="$(grep -E '^usr/share/applications/[^/]+\.desktop$' "$rel_list" | head -n 1 || true)"
+      icon_rel="$(grep -iE '^[^/]+\.(svg|png)$' "$rel_list" | head -n 1 || true)"
+      local to_extract=()
+      [[ -n "$desktop_rel" ]] && to_extract+=("$desktop_rel")
+      [[ -n "$icon_rel" ]] && to_extract+=("$icon_rel")
+      if (( ${#to_extract[@]} > 0 )); then
+        unsquashfs -f -q -o "$offset" -d "$root" "$appimage" "${to_extract[@]}" >/dev/null 2>&1 || true
+        return 0
+      fi
+    fi
+  fi
+
+  (
+    cd "$workdir"
+    APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --appimage-extract "*.desktop" >/dev/null 2>&1 || true
+    APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --appimage-extract "*.svg" >/dev/null 2>&1 || true
+    APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --appimage-extract "*.png" >/dev/null 2>&1 || true
+  )
+}
+
+install_appimage() {
+  local src="$1" do_move="$2" forced_name="$3"
+  [[ -f "$src" ]] || die "No existe el archivo: $src"
+  chmod +x "$src"
+
+  local base_file final_name slug dest_appimage desktop_file old_exec
+  base_file="$(basename "$src")"
+  if [[ -n "$forced_name" ]]; then
+    final_name="$forced_name"
+  else
+    final_name="$(clean_app_name "$base_file")"
+  fi
+  slug="$(slugify "$final_name")"
+
+  mkdir -p "$APPIMAGE_DIR" "$APPS_DIR" "$ICONS_DIR"
+  dest_appimage="$APPIMAGE_DIR/$base_file"
+  desktop_file="$APPS_DIR/${DESKTOP_PREFIX}${slug}.desktop"
+
+  # Si ya estaba instalada una versión anterior de la misma app, recordar su ruta para limpiarla
+  old_exec=""
+  if [[ -f "$desktop_file" ]]; then
+    old_exec="$(desktop_get_key "$desktop_file" "X-AppImage-Setup-Path" || true)"
+  fi
+
+  local src_real dst_real
+  src_real="$(realpath "$src")"
+  dst_real="$(realpath -m "$dest_appimage")"
+  if [[ "$src_real" != "$dst_real" ]]; then
+    if [[ "$do_move" -eq 1 ]]; then
+      mv -f "$src" "$dest_appimage"
+    else
+      cp -f "$src" "$dest_appimage"
+    fi
+  fi
+  chmod +x "$dest_appimage"
+
+  # Extraer .desktop e icono
+  TMP_DIR="$(mktemp -d)"
+  extract_assets "$dest_appimage" "$TMP_DIR"
+  local root="$TMP_DIR/squashfs-root"
+  local src_desktop src_icon dest_icon=""
+  src_desktop="$(find "$root" -maxdepth 4 -name '*.desktop' -type f | head -n 1 || true)"
+  src_icon="$(find "$root" -maxdepth 4 \( -iname '*.svg' -o -iname '*.png' \) -type f | head -n 1 || true)"
+
+  if [[ -n "$src_icon" && -f "$src_icon" ]]; then
+    local ext="${src_icon##*.}"
+    dest_icon="$ICONS_DIR/${slug}.${ext}"
+    cp -f "$src_icon" "$dest_icon"
+  fi
+
+  local categories="Office;"
+  local comment="Aplicación AppImage"
+  local mime_type=""
+  local app_ver=""
+  if [[ -n "$src_desktop" && -f "$src_desktop" ]]; then
+    local c cm mt av
+    c="$(desktop_get_key "$src_desktop" "Categories" || true)"
+    cm="$(desktop_get_key "$src_desktop" "Comment" || true)"
+    mt="$(desktop_get_key "$src_desktop" "MimeType" || true)"
+    av="$(desktop_get_key "$src_desktop" "X-AppImage-Version" || true)"
+    [[ -n "$c" ]] && categories="$c"
+    [[ -n "$cm" ]] && comment="$cm"
+    [[ -n "$mt" ]] && mime_type="$mt"
+    [[ -n "$av" ]] && app_ver="$av"
+  fi
+
+  {
+    echo "[Desktop Entry]"
+    echo "Type=Application"
+    echo "Name=$final_name"
+    echo "Comment=$comment"
+    echo "Exec=\"$dest_appimage\" %f"
+    [[ -n "$dest_icon" ]] && echo "Icon=$dest_icon"
+    echo "Categories=$categories"
+    [[ -n "$mime_type" ]] && echo "MimeType=$mime_type"
+    echo "Terminal=false"
+    echo "StartupNotify=true"
+    [[ -n "$app_ver" ]] && echo "X-AppImage-Version=$app_ver"
+    echo "X-AppImage-Setup-Path=$dest_appimage"
+  } > "$desktop_file"
+
+  # Eliminar versión .AppImage anterior si cambió el nombre del archivo (ej. v1.4.0 -> v1.5.0)
+  if [[ -n "$old_exec" && "$old_exec" != "$dest_appimage" && -f "$old_exec" ]]; then
+    local old_real
+    old_real="$(realpath -m "$old_exec")"
+    if [[ "$old_real" == "$APPIMAGE_DIR"/* ]]; then
+      rm -f "$old_exec"
+      info "Versión anterior eliminada: $(basename "$old_exec")"
+    fi
+  fi
+
+  refresh_desktop_caches
+  info "Instalada: $final_name -> $dest_appimage"
+  info "Lanzador:  $desktop_file"
+}
+
+install_from_github() {
+  local repo="$1" forced_name="$2"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "Repositorio GitHub inválido (esperado usuario/repo): $repo"
+  command -v curl >/dev/null 2>&1 || die "Se requiere 'curl' para descargar desde GitHub."
+
+  local api_url="https://api.github.com/repos/${repo}/releases/latest"
+  info "Consultando último release en GitHub: $repo ..."
+  TMP_DIR="$(mktemp -d)"
+  local json_file="$TMP_DIR/release.json"
+  curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: appimage-setup" "$api_url" -o "$json_file" \
+    || die "No se pudo consultar $api_url (verifica que el repositorio y un release público existan)."
+
+  local py_cmd="python3"
+  if [[ -n "${TRADUCTOR_PYTHON:-}" && -x "${TRADUCTOR_PYTHON:-}" ]]; then
+    py_cmd="$TRADUCTOR_PYTHON"
+  fi
+
+  local parsed
+  parsed="$("$py_cmd" - "$json_file" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+tag = d.get("tag_name", "")
+assets = d.get("assets", [])
+app = next((a for a in assets if a.get("name", "").lower().endswith(".appimage") and "x86_64" in a.get("name", "").lower()), None)
+if not app:
+    app = next((a for a in assets if a.get("name", "").lower().endswith(".appimage")), None)
+if not app:
+    sys.exit(2)
+sha = next((a for a in assets if a.get("name", "") == app["name"] + ".sha256"), None)
+print(tag)
+print(app["name"])
+print(app["browser_download_url"])
+print(sha["browser_download_url"] if sha else "")
+PY
+  )" || die "No se encontró ningún archivo .AppImage en el último release de $repo."
+
+  local tag asset_name app_url sha_url
+  tag="$(printf '%s\n' "$parsed" | sed -n '1p')"
+  asset_name="$(printf '%s\n' "$parsed" | sed -n '2p')"
+  app_url="$(printf '%s\n' "$parsed" | sed -n '3p')"
+  sha_url="$(printf '%s\n' "$parsed" | sed -n '4p')"
+
+  local dl_file="$TMP_DIR/$asset_name"
+  info "Descargando $asset_name ($tag)..."
+  curl -fSL -H "User-Agent: appimage-setup" "$app_url" -o "$dl_file"
+
+  if [[ -n "$sha_url" ]] && command -v sha256sum >/dev/null 2>&1; then
+    local sha_file="$TMP_DIR/${asset_name}.sha256"
+    if curl -fsSL -H "User-Agent: appimage-setup" "$sha_url" -o "$sha_file"; then
+      info "Verificando integridad SHA-256..."
+      (cd "$TMP_DIR" && sha256sum -c "$(basename "$sha_file")") || die "Error de verificación SHA-256 en $asset_name"
+    fi
+  fi
+
+  install_appimage "$dl_file" 1 "$forced_name"
+}
+
+list_installed() {
+  if [[ ! -d "$APPS_DIR" ]]; then
+    info "No hay AppImages instaladas."
+    return
+  fi
+  local found=0 f name path ver
+  for f in "$APPS_DIR/${DESKTOP_PREFIX}"*.desktop; do
+    [[ -f "$f" ]] || continue
+    found=1
+    name="$(desktop_get_key "$f" "Name")"
+    path="$(desktop_get_key "$f" "X-AppImage-Setup-Path" || true)"
+    ver="$(desktop_get_key "$f" "X-AppImage-Version" || true)"
+    printf '  - %s %s -> %s\n' "$name" "${ver:+(v$ver)}" "$path"
+  done
+  if [[ "$found" -eq 0 ]]; then
+    info "No hay AppImages instaladas por appimage-setup."
+  fi
+}
+
+uninstall_app() {
+  local target="${1:-}"
+  [[ -n "$target" ]] || die "Indica el nombre de la aplicación a desinstalar (usa --list para verlas)."
+  local slug desktop_file app_path icon_path
+  slug="$(slugify "$target")"
+  desktop_file="$APPS_DIR/${DESKTOP_PREFIX}${slug}.desktop"
+  [[ -f "$desktop_file" ]] || die "No se encontró la entrada instalada: $desktop_file"
+  app_path="$(desktop_get_key "$desktop_file" "X-AppImage-Setup-Path" || true)"
+  icon_path="$(desktop_get_key "$desktop_file" "Icon" || true)"
+  rm -f "$desktop_file"
+  [[ -n "$app_path" && -f "$app_path" ]] && rm -f "$app_path"
+  [[ -n "$icon_path" && -f "$icon_path" ]] && rm -f "$icon_path"
+  refresh_desktop_caches
+  info "Desinstalada: $target"
+}
+
+MODE=""
+TARGET=""
+DO_MOVE=0
+FORCED_NAME=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --install)
+      MODE="install"; TARGET="${2:-}"; shift 2 ;;
+    --install-github|--update)
+      MODE="github"; TARGET="${2:-}"; shift 2 ;;
+    --uninstall)
+      MODE="uninstall"; TARGET="${2:-}"; shift 2 ;;
+    --list|-l)
+      MODE="list"; shift ;;
+    --move|-m)
+      DO_MOVE=1; shift ;;
+    --name)
+      FORCED_NAME="${2:-}"; shift 2 ;;
+    --help|-h)
+      usage; exit 0 ;;
+    *)
+      die "Opción desconocida: $1 (usa --help)" ;;
+  esac
+done
+
+case "$MODE" in
+  install)   install_appimage "$TARGET" "$DO_MOVE" "$FORCED_NAME" ;;
+  github)    install_from_github "$TARGET" "$FORCED_NAME" ;;
+  uninstall) uninstall_app "$TARGET" ;;
+  list)      list_installed ;;
+  *)         usage; exit 1 ;;
+esac

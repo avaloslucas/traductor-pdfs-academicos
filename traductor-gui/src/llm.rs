@@ -4,9 +4,44 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::Notify;
+
+#[derive(Clone, Default)]
+pub struct CancelSignal {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 #[derive(Clone)]
 pub struct LlmClient {
@@ -22,7 +57,11 @@ impl LlmClient {
             .connect_timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| format!("Error inicializando cliente HTTP: {e}"))?;
-        Ok(Self { http, cfg, detected })
+        Ok(Self {
+            http,
+            cfg,
+            detected,
+        })
     }
 
     fn effective_kind(&self) -> Result<ProviderKind, String> {
@@ -30,7 +69,6 @@ impl LlmClient {
             if let Some(d) = &self.detected {
                 return Ok(d.kind);
             }
-            // Fallback to manually configured API key if present
             if !self.resolve_gemini_key().is_empty() {
                 return Ok(ProviderKind::Gemini);
             }
@@ -38,11 +76,15 @@ impl LlmClient {
                 return Ok(ProviderKind::OpenAiCompatible);
             }
             return Err(
-                "No se detectó ninguna IA instalada (Antigravity, Gemini CLI, Claude CLI, Codex CLI, Ollama ni LM Studio) ni claves API configuradas. Instala una de ellas o configura una API Key."
+                "No se detectó ninguna IA instalada ni clave API configurada. Instala Antigravity, Gemini CLI, Claude CLI, Codex CLI, Ollama o LM Studio, o elige Gemini API / OpenAI."
                     .to_string(),
             );
         }
         Ok(self.cfg.provider)
+    }
+
+    pub fn is_active_cli(&self) -> bool {
+        self.effective_kind().map(|k| k.is_cli()).unwrap_or(false)
     }
 
     pub fn active_backend_label(&self) -> String {
@@ -52,25 +94,27 @@ impl LlmClient {
             }
         }
         match self.effective_kind() {
-            Ok(k) => k.label().to_string(),
+            Ok(k) => k.short_label().to_string(),
             Err(_) => "Sin motor configurado".to_string(),
         }
     }
 
     fn resolve_gemini_key(&self) -> String {
-        if !self.cfg.gemini_api_key.trim().is_empty() {
-            return self.cfg.gemini_api_key.trim().to_string();
-        }
-        if let Some(d) = &self.detected {
-            if d.kind == ProviderKind::Gemini {
-                if let Some(var) = &d.env_key_var {
-                    if let Ok(v) = std::env::var(var) {
-                        if !v.trim().is_empty() {
-                            return v.trim().to_string();
+        if self.cfg.provider == ProviderKind::Auto {
+            if let Some(d) = &self.detected {
+                if d.kind == ProviderKind::Gemini {
+                    if let Some(var) = &d.env_key_var {
+                        if let Ok(v) = std::env::var(var) {
+                            if !v.trim().is_empty() {
+                                return v.trim().to_string();
+                            }
                         }
                     }
                 }
             }
+        }
+        if !self.cfg.gemini_api_key.trim().is_empty() {
+            return self.cfg.gemini_api_key.trim().to_string();
         }
         for var in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
             if let Ok(v) = std::env::var(var) {
@@ -83,21 +127,35 @@ impl LlmClient {
     }
 
     fn resolve_openai_key(&self) -> String {
-        if !self.cfg.openai_api_key.trim().is_empty() {
-            return self.cfg.openai_api_key.trim().to_string();
-        }
-        if let Some(d) = &self.detected {
-            if d.kind == ProviderKind::OpenAiCompatible {
-                if let Some(var) = &d.env_key_var {
-                    if let Ok(v) = std::env::var(var) {
-                        if !v.trim().is_empty() {
-                            return v.trim().to_string();
+        if self.cfg.provider == ProviderKind::Auto {
+            if let Some(d) = &self.detected {
+                if d.kind == ProviderKind::OpenAiCompatible {
+                    if let Some(var) = &d.env_key_var {
+                        if let Ok(v) = std::env::var(var) {
+                            if !v.trim().is_empty() {
+                                return v.trim().to_string();
+                            }
                         }
                     }
                 }
             }
+            return self.cfg.openai_api_key.trim().to_string();
         }
-        for var in ["OPENAI_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY"] {
+        if !self.cfg.openai_api_key.trim().is_empty() {
+            return self.cfg.openai_api_key.trim().to_string();
+        }
+        // Only fall back to matching provider env var so keys are never sent to the wrong endpoint
+        let base_lower = self.cfg.openai_base_url.to_lowercase();
+        let var_opt = if base_lower.contains("openrouter.ai") {
+            Some("OPENROUTER_API_KEY")
+        } else if base_lower.contains("deepseek.com") {
+            Some("DEEPSEEK_API_KEY")
+        } else if base_lower.contains("api.openai.com") {
+            Some("OPENAI_API_KEY")
+        } else {
+            None
+        };
+        if let Some(var) = var_opt {
             if let Ok(v) = std::env::var(var) {
                 if !v.trim().is_empty() {
                     return v.trim().to_string();
@@ -111,7 +169,7 @@ impl LlmClient {
         if let Some(d) = &self.detected {
             if d.kind == kind {
                 if let Some(p) = &d.binary_path {
-                    if p.exists() {
+                    if p.is_file() {
                         return Ok(p.clone());
                     }
                 }
@@ -131,6 +189,33 @@ impl LlmClient {
         })
     }
 
+    fn effective_openai_endpoint_and_model(&self) -> (String, String) {
+        if self.cfg.provider == ProviderKind::Auto {
+            let b = self
+                .detected
+                .as_ref()
+                .filter(|d| d.kind == ProviderKind::OpenAiCompatible)
+                .and_then(|d| d.base_url.as_deref())
+                .unwrap_or(self.cfg.openai_base_url.trim());
+            let m = self
+                .detected
+                .as_ref()
+                .filter(|d| d.kind == ProviderKind::OpenAiCompatible)
+                .and_then(|d| d.model.as_deref())
+                .unwrap_or(self.cfg.openai_model.trim());
+            (b.trim_end_matches('/').to_string(), m.to_string())
+        } else {
+            (
+                self.cfg
+                    .openai_base_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string(),
+                self.cfg.openai_model.trim().to_string(),
+            )
+        }
+    }
+
     pub fn validate_settings(&self) -> Result<(), String> {
         let kind = self.effective_kind()?;
         match kind {
@@ -148,22 +233,27 @@ impl LlmClient {
                     .and_then(|d| d.base_url.as_deref())
                     .unwrap_or(self.cfg.lmstudio_base_url.trim());
                 if url.is_empty() {
-                    return Err("Falta la URL de LM Studio (ej. http://localhost:1234/v1).".to_string());
+                    return Err(
+                        "Falta la URL de LM Studio (ej. http://localhost:1234/v1).".to_string()
+                    );
                 }
             }
             ProviderKind::Gemini => {
                 if self.resolve_gemini_key().is_empty() {
-                    return Err("Falta la clave API de Gemini (o definir GEMINI_API_KEY).".to_string());
+                    return Err(
+                        "Falta la clave API de Gemini (o definir GEMINI_API_KEY).".to_string()
+                    );
                 }
                 if self.cfg.gemini_model.trim().is_empty() {
                     return Err("Falta indicar el modelo de Gemini.".to_string());
                 }
             }
             ProviderKind::OpenAiCompatible => {
-                if self.cfg.openai_base_url.trim().is_empty() {
+                let (base, model) = self.effective_openai_endpoint_and_model();
+                if base.is_empty() {
                     return Err("Falta la URL base del proveedor OpenAI-compatible.".to_string());
                 }
-                if self.cfg.openai_model.trim().is_empty() {
+                if model.is_empty() {
                     return Err("Falta indicar el modelo.".to_string());
                 }
             }
@@ -171,8 +261,7 @@ impl LlmClient {
                 if self.cfg.ollama_base_url.trim().is_empty() {
                     return Err("Falta la URL de Ollama (ej. http://localhost:11434).".to_string());
                 }
-                let model = self.effective_ollama_model();
-                if model.is_empty() {
+                if self.effective_ollama_model().is_empty() {
                     return Err("Falta indicar el modelo de Ollama.".to_string());
                 }
             }
@@ -198,11 +287,13 @@ impl LlmClient {
     pub async fn test_connection(&self) -> Result<String, String> {
         self.validate_settings()?;
         let label = self.active_backend_label();
+        let dummy_cancel = CancelSignal::new();
         let reply = self
             .complete(
                 "Responde únicamente con 'OK' sin texto adicional.",
                 "Prueba de conexión.",
                 false,
+                &dummy_cancel,
             )
             .await?;
         let preview: String = reply.trim().chars().take(60).collect();
@@ -266,32 +357,47 @@ impl LlmClient {
         system_prompt: &str,
         user_prompt: &str,
         use_search_grounding: bool,
+        cancel: &CancelSignal,
     ) -> Result<String, String> {
         let kind = self.effective_kind()?;
         let max_attempts = if kind.is_cli() { 2 } else { 4 };
         let mut last_err = String::new();
         for attempt in 1..=max_attempts {
-            let res = match kind {
-                ProviderKind::AntigravityCli
-                | ProviderKind::GeminiCli
-                | ProviderKind::ClaudeCli
-                | ProviderKind::CodexCli => {
-                    self.call_cli(kind, system_prompt, user_prompt).await
+            if cancel.is_cancelled() {
+                return Err("CANCELADO".to_string());
+            }
+            let fut = async {
+                match kind {
+                    ProviderKind::AntigravityCli
+                    | ProviderKind::GeminiCli
+                    | ProviderKind::ClaudeCli
+                    | ProviderKind::CodexCli => {
+                        self.call_cli(kind, system_prompt, user_prompt).await
+                    }
+                    ProviderKind::LmStudio => self.call_lmstudio(system_prompt, user_prompt).await,
+                    ProviderKind::Gemini => {
+                        self.call_gemini(system_prompt, user_prompt, use_search_grounding)
+                            .await
+                    }
+                    ProviderKind::OpenAiCompatible => {
+                        self.call_openai(system_prompt, user_prompt).await
+                    }
+                    ProviderKind::Ollama => self.call_ollama(system_prompt, user_prompt).await,
+                    ProviderKind::Auto => unreachable!(),
                 }
-                ProviderKind::LmStudio => self.call_lmstudio(system_prompt, user_prompt).await,
-                ProviderKind::Gemini => {
-                    self.call_gemini(system_prompt, user_prompt, use_search_grounding)
-                        .await
-                }
-                ProviderKind::OpenAiCompatible => {
-                    self.call_openai(system_prompt, user_prompt).await
-                }
-                ProviderKind::Ollama => self.call_ollama(system_prompt, user_prompt).await,
-                ProviderKind::Auto => unreachable!(),
             };
+
+            let res = tokio::select! {
+                _ = cancel.cancelled() => return Err("CANCELADO".to_string()),
+                r = fut => r,
+            };
+
             match res {
                 Ok(text) => return Ok(text),
                 Err(e) => {
+                    if cancel.is_cancelled() {
+                        return Err("CANCELADO".to_string());
+                    }
                     last_err = e.clone();
                     let retryable = e.contains("429")
                         || e.contains("500")
@@ -299,11 +405,17 @@ impl LlmClient {
                         || e.contains("503")
                         || e.contains("504")
                         || e.contains("timed out")
-                        || e.contains("connection");
+                        || e.contains("connection")
+                        || e.contains("no output produced")
+                        || e.contains("respuesta vacía");
                     if !retryable || attempt == max_attempts {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_secs(2u64.pow(attempt as u32))).await;
+                    let wait = Duration::from_secs(2u64.pow(attempt as u32));
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err("CANCELADO".to_string()),
+                        _ = tokio::time::sleep(wait) => {}
+                    }
                 }
             }
         }
@@ -319,56 +431,87 @@ impl LlmClient {
         let bin = self.resolve_cli_binary(kind)?;
         let model_override = self.cfg.cli_model.trim();
         let combined_prompt = format!(
-            "=== INSTRUCCIONES DEL SISTEMA ===\n{system_prompt}\n\n=== TAREA ===\n{user_prompt}\n"
+            "=== INSTRUCCIONES DEL SISTEMA ===\n\
+             {system_prompt}\n\
+             REGLA CRÍTICA DE MODO TEXTO PURO (SIN HERRAMIENTAS): NO ejecutes comandos de terminal, NO leas ni escribas archivos en disco, NO invoques herramientas, búsquedas ni subagentes. Todo el texto necesario ya está incluido en este mensaje. Responde DIRECTAMENTE con el resultado final como texto plano/HTML en tu mensaje.\n\n\
+             === TAREA ===\n\
+             {user_prompt}\n"
         );
 
+        // Linux MAX_ARG_STRLEN is 128 KiB per argv element; guard agy's --print=<prompt>
+        if kind == ProviderKind::AntigravityCli && combined_prompt.len() > 122_000 {
+            return Err(format!(
+                "El fragmento ({} KB) supera el límite de argumentos de Linux para agy (122 KB). Reduce el tamaño o divide el capítulo.",
+                combined_prompt.len() / 1024
+            ));
+        }
+
+        let empty_cwd = std::env::temp_dir().join("traductor-pdf-a-html-cli-empty");
+        let _ = std::fs::create_dir_all(&empty_cwd);
+
         let mut cmd = Command::new(&bin);
-        // Strip AppImage's bundled Python env vars so external host CLIs run cleanly
-        cmd.env_remove("PYTHONHOME")
+        // kill_on_drop guarantees no orphan CLI child processes on cancel or timeout!
+        cmd.kill_on_drop(true)
+            .env_remove("PYTHONHOME")
             .env_remove("PYTHONNOUSERSITE")
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::piped())
+            .current_dir(&empty_cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        match kind {
+        let uses_stdin = match kind {
             ProviderKind::AntigravityCli => {
-                cmd.args(["--print", "--output-format", "text", "--disable-slash-commands"]);
+                cmd.args(["--output-format", "text", "--disable-slash-commands"]);
                 if !model_override.is_empty() {
                     cmd.args(["--model", model_override]);
                 }
+                cmd.arg(format!("--print={combined_prompt}"));
+                cmd.stdin(Stdio::null());
+                false
             }
             ProviderKind::GeminiCli => {
-                cmd.args(["-p", "Devuelve únicamente el resultado solicitado según las instrucciones recibidas por entrada estándar."]);
+                cmd.args([
+                    "-p",
+                    "Devuelve únicamente el resultado solicitado según las instrucciones recibidas por entrada estándar.",
+                ]);
                 if !model_override.is_empty() {
                     cmd.args(["-m", model_override]);
                 }
+                cmd.stdin(Stdio::piped());
+                true
             }
             ProviderKind::ClaudeCli => {
                 cmd.args(["-p", "--output-format", "text"]);
                 if !model_override.is_empty() {
                     cmd.args(["--model", model_override]);
                 }
+                cmd.stdin(Stdio::piped());
+                true
             }
             ProviderKind::CodexCli => {
                 cmd.args(["exec", "-"]);
                 if !model_override.is_empty() {
                     cmd.args(["-m", model_override]);
                 }
+                cmd.stdin(Stdio::piped());
+                true
             }
             _ => unreachable!(),
-        }
+        };
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("No se pudo ejecutar {}: {e}", bin.display()))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(combined_prompt.as_bytes())
-                .await
-                .map_err(|e| format!("Error enviando texto a {}: {e}", bin.display()))?;
-            let _ = stdin.shutdown().await;
+        if uses_stdin {
+            if let Some(mut stdin) = child.stdin.take() {
+                // Ignore BrokenPipe so we still capture real stderr/exit code if CLI exits early
+                if let Err(e) = stdin.write_all(combined_prompt.as_bytes()).await {
+                    if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        return Err(format!("Error enviando texto a {}: {e}", bin.display()));
+                    }
+                }
+                let _ = stdin.shutdown().await;
+            }
         }
 
         let output = tokio::time::timeout(Duration::from_secs(600), child.wait_with_output())
@@ -417,22 +560,23 @@ impl LlmClient {
             .and_then(|d| d.base_url.as_deref())
             .unwrap_or(self.cfg.lmstudio_base_url.trim())
             .trim_end_matches('/');
-        let model = if !self.cfg.lmstudio_model.trim().is_empty() && self.cfg.provider == ProviderKind::LmStudio {
-            self.cfg.lmstudio_model.trim().to_string()
-        } else if let Some(m) = self
-            .detected
-            .as_ref()
-            .filter(|d| d.kind == ProviderKind::LmStudio)
-            .and_then(|d| d.model.clone())
-        {
-            m
-        } else {
-            Self::list_lmstudio_models(base)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| "LM Studio no tiene ningún modelo cargado.".to_string())?
-        };
+        let model =
+            if !self.cfg.lmstudio_model.trim().is_empty() && self.cfg.provider == ProviderKind::LmStudio {
+                self.cfg.lmstudio_model.trim().to_string()
+            } else if let Some(m) = self
+                .detected
+                .as_ref()
+                .filter(|d| d.kind == ProviderKind::LmStudio)
+                .and_then(|d| d.model.clone())
+            {
+                m
+            } else {
+                Self::list_lmstudio_models(base)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "LM Studio no tiene ningún modelo cargado.".to_string())?
+            };
         self.call_openai_raw(base, "", &model, system_prompt, user_prompt)
             .await
     }
@@ -445,8 +589,9 @@ impl LlmClient {
     ) -> Result<String, String> {
         let model = self.cfg.gemini_model.trim();
         let key = self.resolve_gemini_key();
+        // Send API key via HTTP header (never in URL query string so it never leaks in error logs!)
         let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         );
         let mut body = json!({
             "systemInstruction": {
@@ -468,6 +613,7 @@ impl LlmClient {
         let resp = self
             .http
             .post(&url)
+            .header("x-goog-api-key", key)
             .json(&body)
             .send()
             .await
@@ -484,16 +630,23 @@ impl LlmClient {
                 text.chars().take(400).collect::<String>()
             ));
         }
-        let val: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("JSON inválido de Gemini: {e}"))?;
-        let parts = val["candidates"][0]["content"]["parts"]
-            .as_array()
-            .ok_or_else(|| {
-                format!(
-                    "Respuesta de Gemini sin contenido: {}",
-                    text.chars().take(400).collect::<String>()
-                )
-            })?;
+        let val: Value =
+            serde_json::from_str(&text).map_err(|e| format!("JSON inválido de Gemini: {e}"))?;
+        let cand = &val["candidates"][0];
+        if let Some(reason) = cand["finishReason"].as_str() {
+            if reason == "MAX_TOKENS" {
+                return Err("Gemini truncó la respuesta (MAX_TOKENS).".to_string());
+            }
+            if reason == "SAFETY" || reason == "RECITATION" {
+                return Err(format!("Gemini bloqueó la respuesta ({reason})."));
+            }
+        }
+        let parts = cand["content"]["parts"].as_array().ok_or_else(|| {
+            format!(
+                "Respuesta de Gemini sin contenido: {}",
+                text.chars().take(400).collect::<String>()
+            )
+        })?;
         let combined: String = parts
             .iter()
             .filter_map(|p| p["text"].as_str())
@@ -506,26 +659,7 @@ impl LlmClient {
     }
 
     async fn call_openai(&self, system_prompt: &str, user_prompt: &str) -> Result<String, String> {
-        let (base, model) = if self.cfg.provider == ProviderKind::Auto {
-            let b = self
-                .detected
-                .as_ref()
-                .filter(|d| d.kind == ProviderKind::OpenAiCompatible)
-                .and_then(|d| d.base_url.as_deref())
-                .unwrap_or(self.cfg.openai_base_url.trim());
-            let m = self
-                .detected
-                .as_ref()
-                .filter(|d| d.kind == ProviderKind::OpenAiCompatible)
-                .and_then(|d| d.model.as_deref())
-                .unwrap_or(self.cfg.openai_model.trim());
-            (b.trim_end_matches('/').to_string(), m.to_string())
-        } else {
-            (
-                self.cfg.openai_base_url.trim().trim_end_matches('/').to_string(),
-                self.cfg.openai_model.trim().to_string(),
-            )
-        };
+        let (base, model) = self.effective_openai_endpoint_and_model();
         let key = self.resolve_openai_key();
         self.call_openai_raw(&base, &key, &model, system_prompt, user_prompt)
             .await
@@ -570,6 +704,9 @@ impl LlmClient {
         }
         let val: Value =
             serde_json::from_str(&text).map_err(|e| format!("JSON inválido de la API: {e}"))?;
+        if val["choices"][0]["finish_reason"].as_str() == Some("length") {
+            return Err("La API truncó la respuesta por límite de tokens (length).".to_string());
+        }
         let content = val["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| {
@@ -618,27 +755,30 @@ impl LlmClient {
         }
         let val: Value =
             serde_json::from_str(&text).map_err(|e| format!("JSON inválido de Ollama: {e}"))?;
-        let content = val["message"]["content"]
-            .as_str()
-            .ok_or_else(|| {
-                format!(
-                    "Respuesta de Ollama sin message.content: {}",
-                    text.chars().take(400).collect::<String>()
-                )
-            })?;
+        if val["done_reason"].as_str() == Some("length") {
+            return Err("Ollama truncó la respuesta por límite de contexto/tokens.".to_string());
+        }
+        let content = val["message"]["content"].as_str().ok_or_else(|| {
+            format!(
+                "Respuesta de Ollama sin message.content: {}",
+                text.chars().take(400).collect::<String>()
+            )
+        })?;
         Ok(content.to_string())
     }
 }
 
+/// Extracts clean HTML even if the LLM wrapped it in ```html ... ``` with leading/trailing prose.
 pub fn strip_markdown_fences(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
+    if let Some(start_idx) = trimmed.find("```") {
+        let after_ticks = &trimmed[start_idx + 3..];
+        let after_lang = after_ticks
             .split_once('\n')
             .map(|(_, body)| body)
-            .unwrap_or(rest);
-        if let Some(body) = after_lang.strip_suffix("```") {
-            return body.trim().to_string();
+            .unwrap_or(after_ticks);
+        if let Some(end_idx) = after_lang.rfind("```") {
+            return after_lang[..end_idx].trim().to_string();
         }
         return after_lang.trim().to_string();
     }
@@ -668,13 +808,14 @@ pub fn build_guidelines_prompt(book_title: &str, chapter_titles: &[String]) -> S
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "Prepara un documento Markdown de referencia (`guias_actualizadas.md`) con las guías de práctica clínica vigentes (ESC, AHA/ACC, EHRA, HRS, WHO, NICE, IDSA, NCCN u organismos internacionales pertinentes a la especialidad del libro) relacionadas con el tratado:\n\n\
+        "Redacta directamente en Markdown (NO crees archivos ni ejecutes comandos) una guía concisa de referencia con las guías de práctica clínica vigentes (ESC, AHA/ACC, EHRA, HRS, WHO, NICE, IDSA, NCCN u organismos internacionales pertinentes a la especialidad del libro) aplicables al tratado:\n\n\
          Título: {book_title}\n\n\
          Capítulos detectados:\n{toc_preview}\n\n\
          Reglas estrictas:\n\
          - Organiza por área temática con el nombre exacto de la guía, sociedad y año de publicación.\n\
          - Incluye solo recomendaciones, clases (I, IIa, IIb, III) y niveles de evidencia (A, B, C) reales y verificables. Si no tienes certeza exacta de una clase o nivel, omítelo o indícalo como recomendación general sin inventar.\n\
-         - Si el libro no corresponde a medicina clínica con guías (p. ej. ciencia básica pura), indícalo brevemente."
+         - Si el libro no corresponde a medicina clínica con guías (p. ej. ciencia básica pura), indícalo brevemente.\n\
+         - Devuelve ÚNICAMENTE el texto Markdown en tu respuesta."
     )
 }
 
@@ -743,9 +884,21 @@ pub fn build_translation_prompt(
         )
     };
 
+    // Keep guidelines budget safe for Linux argv limits on CLI providers
+    let max_guias_bytes = 95_000usize.saturating_sub(source_text.len()).min(10_000);
     let guias_block = if let Some(g) = guidelines_md {
-        let clipped: String = g.chars().take(12000).collect();
-        format!("\n\n=== GUÍAS CLÍNICAS DE REFERENCIA ===\n{clipped}\n=== FIN GUÍAS ===")
+        if max_guias_bytes > 500 {
+            let mut clipped = String::new();
+            for ch in g.chars() {
+                if clipped.len() + ch.len_utf8() > max_guias_bytes {
+                    break;
+                }
+                clipped.push(ch);
+            }
+            format!("\n\n=== GUÍAS CLÍNICAS DE REFERENCIA ===\n{clipped}\n=== FIN GUÍAS ===")
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };

@@ -15,14 +15,31 @@
   const btnTop = document.getElementById("btn-back-top");
   const crumbEl = document.getElementById("brand-crumb");
 
+  function safeGetStorage(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch (_) {
+      return null;
+    }
+  }
+  function safeSetStorage(key, value) {
+    try {
+      localStorage.setItem(key, value);
+    } catch (_) {}
+  }
+
   // ---------- Theme Switcher (8 temas editoriales + selector desplegable) ----------
   const bookSlug = (body && body.dataset && body.dataset.bookSlug) ? body.dataset.bookSlug.replace(/[^a-z0-9_-]/gi, "_") : "zipes";
   const defaultCrumb = (body && body.dataset && body.dataset.defaultCrumb) || ("Edición académica · " + (document.querySelectorAll("article.articulo-medico").length || 32) + " capítulos");
-  const themes = ["light", "sepia", "ivory", "sage", "contrast", "dark", "nord", "oled"];
+  const themes = ["light", "sepia", "ivory", "nyt", "esc", "aha", "hrs", "sage", "contrast", "dark", "nord", "oled"];
   const themeLabels = {
     light: "Claro",
     sepia: "Sepia",
     ivory: "Marfil",
+    nyt: "NYT",
+    esc: "ESC",
+    aha: "AHA",
+    hrs: "HRS",
     sage: "Quirófano",
     contrast: "Contraste",
     dark: "Oscuro",
@@ -32,7 +49,7 @@
   const defaultTheme = (body && body.dataset && body.dataset.defaultTheme && themes.includes(body.dataset.defaultTheme))
     ? body.dataset.defaultTheme
     : "light";
-  let curTheme = localStorage.getItem(bookSlug + "_theme") || defaultTheme;
+  let curTheme = safeGetStorage(bookSlug + "_theme") || defaultTheme;
   if (!themes.includes(curTheme)) curTheme = defaultTheme;
 
   const themePicker = document.getElementById("theme-picker");
@@ -54,7 +71,7 @@
         opt.classList.toggle("active", opt.dataset.themeOpt === t);
       });
     }
-    if (persist) localStorage.setItem(bookSlug + "_theme", t);
+    if (persist) safeSetStorage(bookSlug + "_theme", t);
   }
   applyTheme(curTheme, false);
 
@@ -108,7 +125,7 @@
       body.classList.toggle("sidebar-mobile-open", open);
     } else {
       body.classList.toggle("sidebar-closed", !open);
-      localStorage.setItem(bookSlug + "_sidebar_open", open ? "1" : "0");
+      safeSetStorage(bookSlug + "_sidebar_open", open ? "1" : "0");
     }
     syncSidebarAria();
     if (window.innerWidth > 1020) scheduleAnchorRestore();
@@ -122,7 +139,7 @@
     }
   }
 
-  if (window.innerWidth > 1020 && (localStorage.getItem(bookSlug + "_sidebar_open") || localStorage.getItem("zipes_sidebar_open")) === "0") {
+  if (window.innerWidth > 1020 && safeGetStorage(bookSlug + "_sidebar_open") === "0") {
     body.classList.add("sidebar-closed");
   }
   syncSidebarAria();
@@ -490,10 +507,16 @@
       const end = Math.min(h.text.length, (idx >= 0 ? idx : 0) + 155);
       const rawSlice = (start > 0 ? "…" : "") + h.text.slice(start, end) + (end < h.text.length ? "…" : "");
       let marked = rawSlice;
-      tokens.forEach((tok) => {
-        const re = new RegExp("(" + tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")", "ig");
-        marked = marked.replace(re, "\u0001$1\u0002");
-      });
+      if (tokens.length > 0) {
+        const accentMap = { a: "[aáàäâ]", e: "[eéèëê]", i: "[iíìïî]", o: "[oóòöô]", u: "[uúùüû]", n: "[nñ]", c: "[cç]" };
+        const uniq = [...new Set(tokens)].sort((a, b) => b.length - a.length);
+        const pat = uniq
+          .map((tok) => tok.split("").map((ch) => accentMap[ch] || ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(""))
+          .join("|");
+        try {
+          marked = rawSlice.replace(new RegExp("(" + pat + ")", "ig"), "\u0001$1\u0002");
+        } catch (_) {}
+      }
       const snip = escapeHtml(marked).replace(/\u0001/g, "<mark>").replace(/\u0002/g, "</mark>");
       return (
         '<a class="search-item" href="' + h.href + '">' +
@@ -579,7 +602,7 @@
   }
 
   document.addEventListener("click", (e) => {
-    const img = e.target.closest(".fig-medica img");
+    const img = e.target.closest(".fig-medica img, .portada-cover-img");
     if (img) {
       const cap = img.closest("figure")?.querySelector("figcaption")?.textContent.trim() || img.alt || "";
       openLightbox(img.src, cap);
@@ -759,8 +782,8 @@
       const r = document.createRange();
       r.setStart(startNode, startOff);
       r.setEnd(endNode, endOff);
-      const txt = r.toString();
-      if (txt.slice(0, 24) !== m.quote.slice(0, 24)) return false;
+      const txt = r.toString().replace(/\s+/g, " ").trim();
+      if (txt.slice(0, 24) !== String(m.quote || "").slice(0, 24)) return false;
       return wrapRangeTextNodes(r, m);
     } catch (_) {
       return false;
@@ -807,7 +830,7 @@
       return;
     }
     if (!pendingRange) return;
-    const container = getAnchorContainer(pendingRange.startContainer);
+    const container = getAnchorContainer(pendingRange.commonAncestorContainer);
     if (!container || !container.closest("article.articulo-medico")) { hideHlToolbar(); return; }
     const start = getTextOffsetIn(container, pendingRange.startContainer, pendingRange.startOffset);
     const end = getTextOffsetIn(container, pendingRange.endContainer, pendingRange.endOffset);
@@ -950,7 +973,7 @@
       '<div class="mark-card" data-mid="' + escapeHtml(m.id) + '">' +
         '<span class="mark-dot" data-style="' + escapeHtml(m.style) + '"></span>' +
         '<div class="mark-body">' +
-          '<div class="mark-meta">Cap. ' + m.cap + ' · ' + escapeHtml(m.capTitle) + '</div>' +
+          '<div class="mark-meta">Cap. ' + escapeHtml(String(m.cap || 0)) + ' · ' + escapeHtml(m.capTitle) + '</div>' +
           '<a class="mark-quote" href="#' + escapeHtml(m.cid) + '">«' + escapeHtml(m.quote) + '»</a>' +
           (m.note ? '<div class="mark-note">' + escapeHtml(m.note) + '</div>' : '') +
         '</div>' +
@@ -997,10 +1020,33 @@
           const parsed = JSON.parse(String(reader.result));
           if (!Array.isArray(parsed)) return;
           const existing = new Set(marks.map((x) => x.id));
+          const validStyles = new Set(["hl-yellow", "hl-green", "hl-blue", "hl-pink", "ul-blue", "ul-red"]);
           parsed.forEach((m) => {
-            if (m && m.id && !existing.has(m.id) && m.cid && m.quote) {
-              marks.push(m);
-              restoreMarkInDOM(m);
+            if (
+              m &&
+              typeof m.id === "string" &&
+              !existing.has(m.id) &&
+              typeof m.cid === "string" &&
+              typeof m.quote === "string" &&
+              Number.isInteger(m.start) &&
+              Number.isInteger(m.end) &&
+              m.start >= 0 &&
+              m.end > m.start
+            ) {
+              const clean = {
+                id: m.id,
+                cid: m.cid,
+                cap: Number.isFinite(Number(m.cap)) ? Number(m.cap) : 0,
+                capTitle: typeof m.capTitle === "string" ? m.capTitle : "",
+                start: m.start,
+                end: m.end,
+                quote: m.quote.slice(0, 320),
+                style: validStyles.has(m.style) ? m.style : "hl-yellow",
+                note: typeof m.note === "string" ? m.note : "",
+                ts: Number.isFinite(Number(m.ts)) ? Number(m.ts) : Date.now(),
+              };
+              marks.push(clean);
+              restoreMarkInDOM(clean);
             }
           });
           saveMarks();
@@ -1303,7 +1349,7 @@
     ttTimer = setTimeout(() => {
       const w = wordAtPoint(e.clientX, e.clientY);
       if (!w) { hideTooltip(); return; }
-      const entry = GLOSARIO_ABREV[w] || GLOSARIO_ABREV[w.toUpperCase()];
+      const entry = Object.prototype.hasOwnProperty.call(GLOSARIO_ABREV, w) ? GLOSARIO_ABREV[w] : null;
       if (!entry) { hideTooltip(); return; }
       if (w !== lastWord) {
         lastWord = w;

@@ -23,6 +23,11 @@ def split_chapter(cnum: int):
     txt = sp.read_text(encoding="utf-8")
     total_w = len(txt.split())
     if total_w <= MAX_WORDS:
+        # Clean stale chunks directory if chapter no longer needs splitting
+        stale_cdir = WORK / slug / "chunks"
+        if stale_cdir.exists():
+            import shutil
+            shutil.rmtree(stale_cdir, ignore_errors=True)
         return
 
     # Split at [[PAGINA_PDF: N]] markers
@@ -43,8 +48,9 @@ def split_chapter(cnum: int):
             cur.append(pb)
             cur_w += w
     if cur:
-        # Avoid tiny trailing chunk (<5k words): merge into previous
-        if chunks and cur_w < 5500:
+        # Avoid tiny trailing chunk: merge only if proportional to TARGET_WORDS and won't exceed MAX_WORDS
+        min_tail = max(1200, int(TARGET_WORDS * 0.35))
+        if chunks and cur_w < min_tail and (len(chunks[-1].split()) + cur_w <= MAX_WORDS):
             chunks[-1] = chunks[-1] + "\n\n" + "\n\n".join(cur)
         else:
             chunks.append("\n\n".join(cur))
@@ -67,6 +73,11 @@ def split_chapter(cnum: int):
             "figures": [f.strip() for f in figs],
             "tables": [t.strip() for t in tbls],
         })
+    # Clean up stale part files from previous runs with more chunks
+    for old_f in cdir.glob("part_*.*"):
+        m = re.match(r"part_(\d+)\.", old_f.name)
+        if m and int(m.group(1)) > len(chunks):
+            old_f.unlink(missing_ok=True)
     (cdir / "chunks.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Cap {cnum:02d}: {total_w:,} pal -> {len(chunks)} partes ({', '.join(str(x['words']) for x in meta)})")
 

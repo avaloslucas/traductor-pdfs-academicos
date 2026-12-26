@@ -17,7 +17,8 @@ PY = str(PDF2ZH_PY) if PDF2ZH_PY.exists() else sys.executable
 SCRIPTS = Path(__file__).resolve().parent
 
 
-def stitch_chapter(cnum: int, libro: str | None = None, base_dir: str | None = None):
+def stitch_chapter(cnum: int, libro: str | None = None, base_dir: str | None = None, solo_unir: bool = False):
+    import json
     if base_dir:
         base = Path(base_dir)
     elif libro:
@@ -26,7 +27,16 @@ def stitch_chapter(cnum: int, libro: str | None = None, base_dir: str | None = N
         base = Path(".")
     slug = f"cap_{cnum:02d}"
     cdir = base / "work" / slug / "chunks"
-    parts = sorted(cdir.glob("part_*.html"))
+    chunks_json = cdir / "chunks.json"
+    if chunks_json.exists():
+        meta = json.loads(chunks_json.read_text(encoding="utf-8"))
+        parts = [Path(item["out_html"]) for item in meta]
+        missing = [p for p in parts if not p.exists()]
+        if missing:
+            print(f"ERROR: faltan partes traducidas en {cdir}: {[p.name for p in missing]}")
+            return False
+    else:
+        parts = sorted(cdir.glob("part_*.html"))
     if not parts:
         print(f"ERROR: no hay part_*.html en {cdir}")
         return False
@@ -51,6 +61,9 @@ def stitch_chapter(cnum: int, libro: str | None = None, base_dir: str | None = N
     out.write_text(combined, encoding="utf-8")
     print(f"Unidas {len(parts)} partes -> {out} ({len(combined):,} bytes)")
 
+    if solo_unir:
+        return True
+
     flag = ["--base-dir", base_dir] if base_dir else (["--libro", libro] if libro else [])
     py_exe = sys.executable if Path(sys.executable).exists() else PY
     subprocess.run([py_exe, str(SCRIPTS / "envolver_capitulo.py"), *flag, str(cnum)], check=True)
@@ -62,6 +75,7 @@ def main():
     args = sys.argv[1:]
     libro = None
     base_dir = None
+    solo_unir = False
     nums = []
     i = 0
     while i < len(args):
@@ -71,11 +85,18 @@ def main():
         elif args[i] == "--base-dir" and i + 1 < len(args):
             base_dir = args[i + 1]
             i += 2
+        elif args[i] == "--solo-unir":
+            solo_unir = True
+            i += 1
         else:
             nums.append(int(args[i]))
             i += 1
+    ok_all = True
     for n in nums:
-        stitch_chapter(n, libro, base_dir)
+        if not stitch_chapter(n, libro, base_dir, solo_unir=solo_unir):
+            ok_all = False
+    if not ok_all:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

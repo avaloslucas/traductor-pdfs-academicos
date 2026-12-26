@@ -1,16 +1,17 @@
 use crate::config::{AppConfig, CoverMode, ImageCompression};
 use crate::detect::DetectedBackend;
 use crate::llm::{
-    build_guidelines_prompt, build_translation_prompt, strip_markdown_fences, LlmClient,
-    SYSTEM_PROMPT_TRANSLATE,
+    build_guidelines_prompt, build_translation_prompt, strip_markdown_fences, CancelSignal,
+    LlmClient, SYSTEM_PROMPT_TRANSLATE,
 };
 use crate::runtime::{parse_chapter_range, sanitize_filename, RuntimePaths};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
 
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
@@ -28,7 +29,6 @@ pub struct PdfInspectInfo {
     pub num_pages: u32,
     pub title: String,
     pub author: String,
-    #[allow(dead_code)]
     pub subject: String,
     pub num_chapters: usize,
     pub chapters: Vec<PdfChapterMeta>,
@@ -98,12 +98,12 @@ impl PhaseId {
 
     pub fn label(self) -> &'static str {
         match self {
-            PhaseId::Extract => "1. Extracción PDF",
-            PhaseId::Split => "2. Fragmentación",
-            PhaseId::Guidelines => "3. Guías clínicas",
-            PhaseId::Translate => "4. Traducción IA",
-            PhaseId::Assemble => "5. Validación y capítulos",
-            PhaseId::Package => "6. Empaquetado HTML",
+            PhaseId::Extract => "Extracción",
+            PhaseId::Split => "Fragmentos",
+            PhaseId::Guidelines => "Guías",
+            PhaseId::Translate => "Traducción",
+            PhaseId::Assemble => "Validación",
+            PhaseId::Package => "Empaquetado",
         }
     }
 
@@ -187,17 +187,12 @@ pub async fn inspect_pdf(
     let preview_dir = paths.cache_root.join("previews");
     std::fs::create_dir_all(&preview_dir)
         .map_err(|e| format!("No se pudo crear carpeta de vistas previas: {e}"))?;
-    let preview_png = preview_dir.join(format!(
-        "cover_p{}_{}.png",
-        cover_page,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
+    // Reuse a fixed preview file path so temporary PNGs never accumulate on disk
+    let preview_png = preview_dir.join("cover_preview_latest.png");
 
     let script = paths.scripts_dir.join("extraer_libro.py");
-    let output = Command::new(&paths.python_bin)
+    let mut cmd = Command::new(&paths.python_bin);
+    cmd.kill_on_drop(true)
         .arg(&script)
         .arg("--pdf")
         .arg(pdf_path)
@@ -205,7 +200,9 @@ pub async fn inspect_pdf(
         .arg("--cover-page")
         .arg(cover_page.to_string())
         .arg("--cover-out")
-        .arg(&preview_png)
+        .arg(&preview_png);
+
+    let output = cmd
         .output()
         .await
         .map_err(|e| format!("Error ejecutando Python ({:?}): {e}", paths.python_bin))?;
@@ -235,15 +232,20 @@ async fn run_python(
     paths: &RuntimePaths,
     script_name: &str,
     args: &[String],
+    cancel: &CancelSignal,
     tx: &mpsc::UnboundedSender<PipelineEvent>,
 ) -> Result<String, String> {
+    if cancel.is_cancelled() {
+        return Err("CANCELADO".to_string());
+    }
     let script = paths.scripts_dir.join(script_name);
-    let output = Command::new(&paths.python_bin)
-        .arg(&script)
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| format!("Error ejecutando {script_name}: {e}"))?;
+    let mut cmd = Command::new(&paths.python_bin);
+    cmd.kill_on_drop(true).arg(&script).args(args);
+
+    let output = tokio::select! {
+        _ = cancel.cancelled() => return Err("CANCELADO".to_string()),
+        res = cmd.output() => res.map_err(|e| format!("Error ejecutando {script_name}: {e}"))?,
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -267,7 +269,7 @@ async fn run_python(
 pub async fn run_pipeline(
     paths: RuntimePaths,
     req: JobRequest,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelSignal,
     tx: mpsc::UnboundedSender<PipelineEvent>,
 ) {
     let res = run_pipeline_inner(paths, req, cancel.clone(), tx.clone()).await;
@@ -275,7 +277,7 @@ pub async fn run_pipeline(
         Ok(result) => {
             let _ = tx.send(PipelineEvent::ReadyToSave(result));
         }
-        Err(e) if cancel.load(Ordering::Relaxed) || e == "CANCELADO" => {
+        Err(e) if cancel.is_cancelled() || e == "CANCELADO" => {
             let _ = tx.send(PipelineEvent::Cancelled);
         }
         Err(e) => {
@@ -287,11 +289,11 @@ pub async fn run_pipeline(
 async fn run_pipeline_inner(
     paths: RuntimePaths,
     req: JobRequest,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelSignal,
     tx: mpsc::UnboundedSender<PipelineEvent>,
 ) -> Result<PipelineResult, String> {
     let check_cancel = || -> Result<(), String> {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             Err("CANCELADO".to_string())
         } else {
             Ok(())
@@ -356,15 +358,14 @@ async fn run_pipeline_inner(
     .map_err(|e| format!("Error escribiendo libro_meta.json: {e}"))?;
 
     let _ = tx.send(PipelineEvent::Log(format!(
-        "PDF original (solo lectura, no se borrará): {}",
+        "PDF original (solo lectura): {}",
         req.pdf_path.display()
     )));
     let _ = tx.send(PipelineEvent::Log(format!(
-        "Directorio temporal de trabajo: {}",
+        "Directorio temporal: {}",
         work_dir.display()
     )));
 
-    // Handle cover image
     let cover_dst = work_dir.join("salida_html/assets/img/portada.png");
     if cover_dst.exists() && req.cover_mode != CoverMode::PdfImage {
         let _ = std::fs::remove_file(&cover_dst);
@@ -377,7 +378,7 @@ async fn run_pipeline_inner(
         status: PhaseStatus::Active,
     });
     let _ = tx.send(PipelineEvent::Stage {
-        title: "Extrayendo texto, referencias y figuras del PDF...".to_string(),
+        title: "Extrayendo texto, referencias y figuras...".to_string(),
         progress: 0.08,
     });
 
@@ -410,7 +411,7 @@ async fn run_pipeline_inner(
     for c in &selected_chapters {
         extract_args.push(c.to_string());
     }
-    run_python(&paths, "extraer_libro.py", &extract_args, &tx).await?;
+    run_python(&paths, "extraer_libro.py", &extract_args, &cancel, &tx).await?;
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Extract,
         status: PhaseStatus::Done,
@@ -424,10 +425,12 @@ async fn run_pipeline_inner(
     let chapters: Vec<ChapterManifestSummary> = serde_json::from_str(&manifest_txt)
         .map_err(|e| format!("libro_manifest.json inválido: {e}"))?;
     if chapters.is_empty() {
-        return Err("No se extrajo ningún capítulo del PDF (revisa el rango de capítulos).".to_string());
+        return Err(
+            "No se extrajo ningún capítulo del PDF (revisa el rango de capítulos).".to_string(),
+        );
     }
 
-    // Stage 2: Split long chapters into LLM-safe chunks (~8k target, >11k split)
+    // Stage 2: Split long chapters into LLM/CLI-safe chunks (~6k target, >9k split)
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Split,
         status: PhaseStatus::Active,
@@ -440,14 +443,14 @@ async fn run_pipeline_inner(
         "--base-dir".to_string(),
         base_str.clone(),
         "--target-words".to_string(),
-        "8000".to_string(),
+        "6000".to_string(),
         "--max-words".to_string(),
-        "11000".to_string(),
+        "9000".to_string(),
     ];
     for c in &chapters {
         split_args.push(c.chapter.to_string());
     }
-    run_python(&paths, "dividir_fuente.py", &split_args, &tx).await?;
+    run_python(&paths, "dividir_fuente.py", &split_args, &cancel, &tx).await?;
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Split,
         status: PhaseStatus::Done,
@@ -465,6 +468,13 @@ async fn run_pipeline_inner(
             title: "Compilando guías clínicas vigentes...".to_string(),
             progress: 0.18,
         });
+        let cached_guias = if req.resume_existing && guidelines_file.exists() {
+            std::fs::read_to_string(&guidelines_file)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
         let loaded = if let Some(custom_g) = &req.custom_guidelines_path {
             let content = std::fs::read_to_string(custom_g)
                 .map_err(|e| format!("Error leyendo archivo de guías: {e}"))?;
@@ -474,35 +484,44 @@ async fn run_pipeline_inner(
                 custom_g.display()
             )));
             Some(content)
-        } else if req.resume_existing && guidelines_file.exists() {
-            let content = std::fs::read_to_string(&guidelines_file).unwrap_or_default();
-            if !content.trim().is_empty() {
-                let _ = tx.send(PipelineEvent::Log(
-                    "Reutilizando guias_actualizadas.md de la sesión previa.".to_string(),
-                ));
-                Some(content)
-            } else {
-                None
-            }
+        } else if let Some(content) = cached_guias {
+            let _ = tx.send(PipelineEvent::Log(
+                "Reutilizando guias_actualizadas.md de la sesión previa.".to_string(),
+            ));
+            Some(content)
         } else {
             let titles: Vec<String> = chapters.iter().map(|c| c.title_en.clone()).collect();
             let prompt = build_guidelines_prompt(&req.book_title, &titles);
             let _ = tx.send(PipelineEvent::Log(
-                "Consultando guías clínicas vigentes con el proveedor configurado...".to_string(),
+                "Consultando guías clínicas vigentes...".to_string(),
             ));
-            let md = llm
+            match llm
                 .complete(
                     "Eres un especialista en medicina basada en la evidencia. Compila solo guías y recomendaciones reales y verificables.",
                     &prompt,
                     true,
+                    &cancel,
                 )
-                .await?;
-            let _ = std::fs::write(&guidelines_file, &md);
-            let _ = tx.send(PipelineEvent::Log(format!(
-                "Guías compiladas ({} caracteres).",
-                md.len()
-            )));
-            Some(md)
+                .await
+            {
+                Ok(md) => {
+                    let _ = std::fs::write(&guidelines_file, &md);
+                    let _ = tx.send(PipelineEvent::Log(format!(
+                        "Guías compiladas ({} caracteres).",
+                        md.len()
+                    )));
+                    Some(md)
+                }
+                Err(e) if cancel.is_cancelled() || e == "CANCELADO" => {
+                    return Err("CANCELADO".to_string());
+                }
+                Err(e) => {
+                    let _ = tx.send(PipelineEvent::Log(format!(
+                        "AVISO: No se pudieron compilar guías automáticamente ({e}). Se continúa la traducción."
+                    )));
+                    None
+                }
+            }
         };
         let _ = tx.send(PipelineEvent::PhaseUpdate {
             phase: PhaseId::Guidelines,
@@ -590,9 +609,14 @@ async fn run_pipeline_inner(
         title: format!("Traduciendo (0/{total_units})..."),
         progress: 0.20,
     });
-    let sem = Arc::new(Semaphore::new(req.concurrency.clamp(1, 8)));
+    let eff_concurrency = if llm.is_active_cli() {
+        req.concurrency.clamp(1, 2)
+    } else {
+        req.concurrency.clamp(1, 8)
+    };
+    let sem = Arc::new(Semaphore::new(eff_concurrency));
     let done_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut handles = Vec::new();
+    let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
 
     for unit in units {
         let sem = sem.clone();
@@ -605,23 +629,25 @@ async fn run_pipeline_inner(
         let include_guias = req.include_guidelines;
         let resume = req.resume_existing;
 
-        handles.push(tokio::spawn(async move {
-            if cancel.load(Ordering::Relaxed) {
+        join_set.spawn(async move {
+            if cancel.is_cancelled() {
                 return Err("CANCELADO".to_string());
             }
 
-            if resume && unit.out_path.exists() {
-                if let Ok(m) = std::fs::metadata(&unit.out_path) {
-                    if m.len() > 600 {
+            if resume && unit.out_path.is_file() {
+                if let Ok(existing) = std::fs::read_to_string(&unit.out_path) {
+                    if existing.len() > 400
+                        && (existing.contains("</p>") || existing.contains("<h"))
+                    {
                         let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
                         let frac = 0.20 + 0.65 * (done as f32 / total_units.max(1) as f32);
                         let _ = tx.send(PipelineEvent::UnitUpdate {
                             index: unit.index,
                             status: UnitStatus::Resumed,
-                            detail: format!("Reutilizado ({:.1} KB)", m.len() as f64 / 1024.0),
+                            detail: format!("{:.1} KB", existing.len() as f64 / 1024.0),
                         });
                         let _ = tx.send(PipelineEvent::Log(format!(
-                            "Cap. {:02} (parte {}/{}) ya traducido — omitido (reanudar).",
+                            "Cap. {:02} ({}/{}) reutilizado.",
                             unit.cap, unit.part_idx, unit.total_parts
                         )));
                         let _ = tx.send(PipelineEvent::Stage {
@@ -633,26 +659,22 @@ async fn run_pipeline_inner(
                 }
             }
 
-            let _permit = sem
-                .acquire_owned()
-                .await
-                .map_err(|_| "Semáforo cerrado".to_string())?;
-            if cancel.load(Ordering::Relaxed) {
+            let _permit = tokio::select! {
+                _ = cancel.cancelled() => return Err("CANCELADO".to_string()),
+                p = sem.acquire_owned() => p.map_err(|_| "Semáforo cerrado".to_string())?,
+            };
+            if cancel.is_cancelled() {
                 return Err("CANCELADO".to_string());
             }
 
-            let src_txt = std::fs::read_to_string(&unit.src_path).map_err(|e| {
-                format!(
-                    "Error leyendo fuente {}: {e}",
-                    unit.src_path.display()
-                )
-            })?;
+            let src_txt = std::fs::read_to_string(&unit.src_path)
+                .map_err(|e| format!("Error leyendo fuente {}: {e}", unit.src_path.display()))?;
             let src_words = src_txt.split_whitespace().count();
 
             let _ = tx.send(PipelineEvent::UnitUpdate {
                 index: unit.index,
                 status: UnitStatus::Running,
-                detail: format!("Traduciendo (~{src_words} pal.)..."),
+                detail: format!("~{src_words} pal."),
             });
             let _ = tx.send(PipelineEvent::Log(format!(
                 "Traduciendo Cap. {:02} ({}/{}) — {}...",
@@ -670,18 +692,23 @@ async fn run_pipeline_inner(
                 include_guias,
             );
 
-            let raw_html = match llm.complete(SYSTEM_PROMPT_TRANSLATE, &prompt, false).await {
+            let raw_html = match llm
+                .complete(SYSTEM_PROMPT_TRANSLATE, &prompt, false, &cancel)
+                .await
+            {
                 Ok(h) => h,
                 Err(e) => {
-                    let _ = tx.send(PipelineEvent::UnitUpdate {
-                        index: unit.index,
-                        status: UnitStatus::Error,
-                        detail: e.chars().take(80).collect(),
-                    });
+                    if !cancel.is_cancelled() && e != "CANCELADO" {
+                        let _ = tx.send(PipelineEvent::UnitUpdate {
+                            index: unit.index,
+                            status: UnitStatus::Error,
+                            detail: e.chars().take(70).collect(),
+                        });
+                    }
                     return Err(e);
                 }
             };
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return Err("CANCELADO".to_string());
             }
 
@@ -689,22 +716,22 @@ async fn run_pipeline_inner(
             if let Some(parent) = unit.out_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(&unit.out_path, &clean_html).map_err(|e| {
-                format!(
-                    "Error escribiendo {}: {e}",
-                    unit.out_path.display()
-                )
-            })?;
+            // Atomic write so interrupted runs never leave half-written HTML files
+            let tmp_out = unit.out_path.with_extension("html.tmp");
+            std::fs::write(&tmp_out, &clean_html)
+                .map_err(|e| format!("Error escribiendo {}: {e}", tmp_out.display()))?;
+            std::fs::rename(&tmp_out, &unit.out_path)
+                .map_err(|e| format!("Error guardando {}: {e}", unit.out_path.display()))?;
 
             let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
             let frac = 0.20 + 0.65 * (done as f32 / total_units.max(1) as f32);
             let _ = tx.send(PipelineEvent::UnitUpdate {
                 index: unit.index,
                 status: UnitStatus::Done,
-                detail: format!("Listo ({:.1} KB)", clean_html.len() as f64 / 1024.0),
+                detail: format!("{:.1} KB", clean_html.len() as f64 / 1024.0),
             });
             let _ = tx.send(PipelineEvent::Log(format!(
-                "✓ Cap. {:02} ({}/{}) completado ({} bytes).",
+                "Cap. {:02} ({}/{}) completado ({} bytes).",
                 unit.cap,
                 unit.part_idx,
                 unit.total_parts,
@@ -715,39 +742,74 @@ async fn run_pipeline_inner(
                 progress: frac,
             });
             Ok(())
-        }));
+        });
     }
 
-    for h in handles {
-        let r = h
-            .await
-            .map_err(|e| format!("Error interno en tarea de traducción: {e}"))?;
-        r?;
+    // Drain JoinSet; on ANY error or cancellation, abort all remaining tasks immediately!
+    let mut first_error: Option<String> = None;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled(), if first_error.is_none() => {
+                first_error = Some("CANCELADO".to_string());
+                join_set.abort_all();
+                break;
+            }
+            next = join_set.join_next() => {
+                match next {
+                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(e))) => {
+                        first_error = Some(e);
+                        cancel.cancel();
+                        join_set.abort_all();
+                        break;
+                    }
+                    Some(Err(join_err)) => {
+                        if !join_err.is_cancelled() {
+                            first_error = Some(format!("Error interno en tarea: {join_err}"));
+                        }
+                        cancel.cancel();
+                        join_set.abort_all();
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
     }
+    while join_set.join_next().await.is_some() {}
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Translate,
         status: PhaseStatus::Done,
     });
     check_cancel()?;
 
-    // Stage 4: Stitch chunked chapters + wrap all chapters
+    // Stage 4: Stitch chunked chapters + wrap ONLY the chapters from this run
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Assemble,
         status: PhaseStatus::Active,
     });
     let _ = tx.send(PipelineEvent::Stage {
-        title: "Ensamblando capítulos y validando integridad...".to_string(),
+        title: "Ensamblando y validando capítulos...".to_string(),
         progress: 0.87,
     });
 
     if !chunked_chapters.is_empty() {
-        let mut args = vec!["--base-dir".to_string(), base_str.clone()];
+        let mut args = vec![
+            "--base-dir".to_string(),
+            base_str.clone(),
+            "--solo-unir".to_string(),
+        ];
         for c in &chunked_chapters {
             args.push(c.to_string());
         }
-        // unir_partes also runs envolver & validar; ignore non-zero validation here and run full report below
-        let _ = run_python(&paths, "unir_partes.py", &args, &tx).await;
+        run_python(&paths, "unir_partes.py", &args, &cancel, &tx).await?;
     }
+
+    let chapter_nums: Vec<String> = chapters.iter().map(|c| c.chapter.to_string()).collect();
 
     let mut wrap_args = vec![
         "--base-dir".to_string(),
@@ -756,26 +818,25 @@ async fn run_pipeline_inner(
         req.book_title.clone(),
         "--tema".to_string(),
         req.default_theme.clone(),
-        "all".to_string(),
     ];
-    run_python(&paths, "envolver_capitulo.py", &wrap_args, &tx).await?;
-    wrap_args.clear();
+    wrap_args.extend(chapter_nums.clone());
+    run_python(&paths, "envolver_capitulo.py", &wrap_args, &cancel, &tx).await?;
 
-    // Run validator (log warnings/errors without hard-aborting if user still wants to inspect HTML)
     let mut val_args = vec!["--base-dir".to_string(), base_str.clone()];
-    for ch in &chapters {
-        val_args.push(ch.chapter.to_string());
-    }
-    if let Err(e) = run_python(&paths, "validar_html.py", &val_args, &tx).await {
+    val_args.extend(chapter_nums.clone());
+    if let Err(e) = run_python(&paths, "validar_html.py", &val_args, &cancel, &tx).await {
+        if cancel.is_cancelled() || e == "CANCELADO" {
+            return Err("CANCELADO".to_string());
+        }
         let _ = tx.send(PipelineEvent::Log(format!(
-            "AVISO del validador (se continúa con el empaquetado): {e}"
+            "AVISO del validador (se continúa el empaquetado): {e}"
         )));
     }
     check_cancel()?;
 
-    // Stage 5: Assemble master index.html
+    // Stage 5: Assemble master index.html with exact chapter list
     let _ = tx.send(PipelineEvent::Stage {
-        title: "Generando índice maestro y buscador offline...".to_string(),
+        title: "Generando índice y buscador offline...".to_string(),
         progress: 0.92,
     });
     let mut idx_args = vec![
@@ -797,7 +858,9 @@ async fn run_pipeline_inner(
     } else {
         idx_args.push("--sin-ecg".to_string());
     }
-    run_python(&paths, "ensamblar_indice.py", &idx_args, &tx).await?;
+    idx_args.push("--capitulos".to_string());
+    idx_args.extend(chapter_nums);
+    run_python(&paths, "ensamblar_indice.py", &idx_args, &cancel, &tx).await?;
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Assemble,
         status: PhaseStatus::Done,
@@ -810,7 +873,7 @@ async fn run_pipeline_inner(
         status: PhaseStatus::Active,
     });
     let _ = tx.send(PipelineEvent::Stage {
-        title: "Empaquetando HTML único autocontenido...".to_string(),
+        title: "Empaquetando HTML autocontenido...".to_string(),
         progress: 0.96,
     });
     let temp_html_path = work_dir.join("salida_unica.html");
@@ -837,7 +900,7 @@ async fn run_pipeline_inner(
         }
         ImageCompression::PngOriginal => {}
     }
-    run_python(&paths, "empaquetar_unico.py", &pkg_args, &tx).await?;
+    run_python(&paths, "empaquetar_unico.py", &pkg_args, &cancel, &tx).await?;
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Package,
         status: PhaseStatus::Done,
@@ -850,7 +913,7 @@ async fn run_pipeline_inner(
     let suggested_filename = sanitize_filename(&req.book_title);
 
     let _ = tx.send(PipelineEvent::Stage {
-        title: "¡HTML generado! Elige dónde guardarlo.".to_string(),
+        title: "HTML listo para guardar".to_string(),
         progress: 1.0,
     });
 

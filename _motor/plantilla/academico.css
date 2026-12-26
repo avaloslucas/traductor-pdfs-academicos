@@ -90,6 +90,10 @@
   --accent-gold-bg: #f6eed8;
   --accent-guide-bg: #e7f0eb;
   --shadow-card: 0 1px 2px rgba(42, 35, 28, 0.05), 0 8px 24px rgba(42, 35, 28, 0.06);
+  --table-head-bg: #4e3922;
+  --table-head-border: #362717;
+  --portada-bg: linear-gradient(140deg, #211a12 0%, #443321 58%, #63492c 100%);
+  --brand-mark-bg: linear-gradient(135deg, #4e3922, #735533);
 }
 
 /* Tema Oscuro — Guardia nocturna */
@@ -321,6 +325,165 @@
   --table-head-border: #000000;
   --portada-bg: linear-gradient(140deg, #000000 0%, #00235e 100%);
   --brand-mark-bg: #000000;
+}
+
+/* Tema New York Times — Prensa editorial clásica de alta legibilidad */
+[data-theme="nyt"] {
+  --bg-page: #f5f5f3;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-muted: #f7f7f5;
+  --bg-topbar: #ffffff;
+  --bg-sidebar: #121212;
+  --bg-sidebar-elev: #1a1a1a;
+  --bg-sidebar-hover: #282828;
+  --bg-sidebar-active: #326891;
+  --border-sidebar: rgba(255, 255, 255, 0.12);
+  --text-sidebar: #ededeb;
+  --text-sidebar-muted: #a6a6a2;
+  --text-main: #121212;
+  --text-secondary: #363636;
+  --text-muted: #666666;
+  --accent-primary: #121212;
+  --accent-secondary: #326891;
+  --accent-soft: #eef4f8;
+  --accent-gold: #8a6411;
+  --accent-gold-bg: #faf7ee;
+  --accent-gold-border: #c9ab59;
+  --accent-gold-text: #594007;
+  --accent-guide: #265c4b;
+  --accent-guide-bg: #f1f6f4;
+  --accent-guide-border: #4d8573;
+  --accent-guide-text: #1b4336;
+  --border-light: #e2e2df;
+  --border-mid: #c5c5c0;
+  --shadow-card: 0 1px 0 rgba(18, 18, 18, 0.08), 0 4px 18px rgba(18, 18, 18, 0.04);
+  --shadow-topbar: 0 1px 0 #121212;
+  --table-head-bg: #121212;
+  --table-head-border: #000000;
+  --portada-bg: linear-gradient(155deg, #121212 0%, #1f2429 65%, #2b3b4a 100%);
+  --brand-mark-bg: #121212;
+}
+
+[data-theme="nyt"] .articulo-medico {
+  border-top: 3px solid #121212;
+  border-radius: 2px;
+}
+
+[data-theme="nyt"] .portada-libro {
+  border-top: 4px double rgba(255, 255, 255, 0.55);
+  border-radius: 4px;
+}
+
+/* Tema ESC — European Society of Cardiology */
+[data-theme="esc"] {
+  --bg-page: #edf2f8;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-muted: #f2f6fb;
+  --bg-topbar: #ffffff;
+  --bg-sidebar: #002147;
+  --bg-sidebar-elev: #002b5c;
+  --bg-sidebar-hover: #003b7a;
+  --bg-sidebar-active: #0077c8;
+  --border-sidebar: rgba(255, 255, 255, 0.11);
+  --text-sidebar: #dde8f5;
+  --text-sidebar-muted: #92b2d4;
+  --text-main: #132238;
+  --text-secondary: #374c66;
+  --text-muted: #5e738d;
+  --accent-primary: #003366;
+  --accent-secondary: #0077c8;
+  --accent-soft: #e6f2fc;
+  --accent-gold: #b58900;
+  --accent-gold-bg: #fdf9eb;
+  --accent-gold-border: #d9b44a;
+  --accent-gold-text: #705300;
+  --accent-guide: #005c99;
+  --accent-guide-bg: #ebf4fc;
+  --accent-guide-border: #0077c8;
+  --accent-guide-text: #003b66;
+  --border-light: #d4e0ee;
+  --border-mid: #b2c5db;
+  --shadow-card: 0 1px 2px rgba(0, 33, 71, 0.05), 0 8px 26px rgba(0, 33, 71, 0.06);
+  --table-head-bg: #003366;
+  --table-head-border: #002147;
+  --portada-bg: linear-gradient(135deg, #001a38 0%, #003366 55%, #006bb3 100%);
+  --brand-mark-bg: linear-gradient(135deg, #003366, #0077c8);
+}
+
+/* Tema AHA — American Heart Association */
+[data-theme="aha"] {
+  --bg-page: #f7f3f4;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-muted: #faf5f6;
+  --bg-topbar: #ffffff;
+  --bg-sidebar: #1c1215;
+  --bg-sidebar-elev: #27191d;
+  --bg-sidebar-hover: #382329;
+  --bg-sidebar-active: #c10e21;
+  --border-sidebar: rgba(255, 255, 255, 0.1);
+  --text-sidebar: #f0e4e6;
+  --text-sidebar-muted: #bda3a8;
+  --text-main: #1f1719;
+  --text-secondary: #4a3b3f;
+  --text-muted: #736065;
+  --accent-primary: #a60c1d;
+  --accent-secondary: #c10e21;
+  --accent-soft: #fdecef;
+  --accent-gold: #9e6c09;
+  --accent-gold-bg: #fcf7ea;
+  --accent-gold-border: #d4a63a;
+  --accent-gold-text: #664403;
+  --accent-guide: #0f6356;
+  --accent-guide-bg: #eef7f5;
+  --accent-guide-border: #258777;
+  --accent-guide-text: #0a463d;
+  --border-light: #e6d8db;
+  --border-mid: #cfb8bd;
+  --shadow-card: 0 1px 2px rgba(28, 18, 21, 0.05), 0 8px 26px rgba(166, 12, 29, 0.055);
+  --table-head-bg: #a60c1d;
+  --table-head-border: #780713;
+  --portada-bg: linear-gradient(135deg, #2b060b 0%, #8a0a18 55%, #c10e21 100%);
+  --brand-mark-bg: linear-gradient(135deg, #990b1a, #c10e21);
+}
+
+/* Tema HRS — Heart Rhythm Society */
+[data-theme="hrs"] {
+  --bg-page: #edf4f6;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-muted: #f2f8f9;
+  --bg-topbar: #ffffff;
+  --bg-sidebar: #071e30;
+  --bg-sidebar-elev: #0c2b42;
+  --bg-sidebar-hover: #133c59;
+  --bg-sidebar-active: #00838f;
+  --border-sidebar: rgba(255, 255, 255, 0.1);
+  --text-sidebar: #d9ecf0;
+  --text-sidebar-muted: #8ab4c2;
+  --text-main: #132533;
+  --text-secondary: #395366;
+  --text-muted: #5d788a;
+  --accent-primary: #0b3959;
+  --accent-secondary: #00838f;
+  --accent-soft: #e3f5f7;
+  --accent-gold: #b07d0e;
+  --accent-gold-bg: #fdf8eb;
+  --accent-gold-border: #d9ad43;
+  --accent-gold-text: #6e4c05;
+  --accent-guide: #006d77;
+  --accent-guide-bg: #e8f6f7;
+  --accent-guide-border: #0095a3;
+  --accent-guide-text: #004c54;
+  --border-light: #d1e3e8;
+  --border-mid: #aec9d1;
+  --shadow-card: 0 1px 2px rgba(7, 30, 48, 0.05), 0 8px 26px rgba(0, 131, 143, 0.06);
+  --table-head-bg: #0b3959;
+  --table-head-border: #062338;
+  --portada-bg: linear-gradient(135deg, #061a2b 0%, #0b3959 54%, #007985 100%);
+  --brand-mark-bg: linear-gradient(135deg, #0b3959, #00838f);
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -1492,7 +1655,7 @@ mark.indispensable {
   font-size: 0.72rem;
   font-weight: 700;
   color: #ffffff;
-  background: #0d3254;
+  background: var(--table-head-bg, #0d3254);
   border-radius: 4px;
   padding: 2px 6px;
   flex-shrink: 0;

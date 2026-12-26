@@ -25,12 +25,20 @@ WORK_ROOT = Path("work")
 
 HEADER_Y_MAX = 42.0
 FOOTER_Y_MIN = 748.0
+CUSTOM_FOOTER_Y = False
 DPI = 220
 SCALE = DPI / 72.0
 
-FIG_CAP_RE = re.compile(r"^(e?Fig\.)\s+(\d+\.\d+)(?:\s|[\u2003\u2002\xa0])", re.I)
-TBL_CAP_RE = re.compile(r"^TABLE\s+(\d+\.\d+)(?:\s|[\u2003\u2002\xa0])", re.I)
+FIG_CAP_RE = re.compile(r"^(e?Fig\.|e?Figure)\s+(\d+(?:\.\d+)?)(?:\s|[:.]|[\u2003\u2002\xa0])", re.I)
+TBL_CAP_RE = re.compile(r"^TABLE\s+(\d+(?:\.\d+)?)(?:\s|[:.]|[\u2003\u2002\xa0])", re.I)
 PAGE_NUM_RE = re.compile(r"^\d{1,4}$")
+
+
+def page_footer_y(page: fitz.Page) -> float:
+    """Dynamic footer threshold so A4 (842pt) or taller PDFs never lose bottom ~11% content."""
+    if CUSTOM_FOOTER_Y:
+        return FOOTER_Y_MIN
+    return max(FOOTER_Y_MIN, page.rect.height - 44.0)
 
 
 def fig_key(prefix: str, num: str):
@@ -49,7 +57,7 @@ def norm_spaces(s: str) -> str:
     return s.strip()
 
 
-def mask_header_footer(img: Image.Image, clip: fitz.Rect, raw_blocks) -> Image.Image:
+def mask_header_footer(img: Image.Image, clip: fitz.Rect, raw_blocks, footer_y: float = FOOTER_Y_MIN) -> Image.Image:
     """Erase any running header/footer text box accidentally overlapping the figure's white margin."""
     from PIL import ImageDraw
     draw = ImageDraw.Draw(img)
@@ -59,7 +67,7 @@ def mask_header_footer(img: Image.Image, clip: fitz.Rect, raw_blocks) -> Image.I
             continue
         t = norm_spaces(btxt)
         is_hdr = (by1 <= 40.5) and (t.startswith("CHAPTER") or PAGE_NUM_RE.match(t) or "·" in t and by1 < 40)
-        is_ftr = (by0 >= FOOTER_Y_MIN)
+        is_ftr = (by0 >= footer_y)
         if not (is_hdr or is_ftr):
             continue
         r = fitz.Rect(bx0, by0, bx1, by1) & clip
@@ -239,12 +247,13 @@ def find_figure_bbox(page: fitz.Page, cap_bbox, all_caps_rects, all_tbl_rects, t
 
     # Also gather vector drawings inside [band_x0, y_floor, band_x1, cy0 + 2]
     # Ignore thin full-page border lines or tiny 1pt rules under headers
+    footer_y = page_footer_y(page)
     draw_rects = []
     for d in page.get_drawings():
         r = d["rect"]
         if r.y1 <= y_floor - 4 or r.y0 >= cy0 + 3:
             continue
-        if r.y0 < 18 or r.y1 > FOOTER_Y_MIN:
+        if r.y0 < 18 or r.y1 > footer_y:
             continue
         # Skip horizontal page rules near header/footer
         if r.width > 480 and r.height < 3.0 and r.y0 < 45:
@@ -305,7 +314,7 @@ def find_figure_bbox(page: fitz.Page, cap_bbox, all_caps_rects, all_tbl_rects, t
         # Never swallow running header/footer
         if by1 <= 40.5 and (t.startswith("CHAPTER") or PAGE_NUM_RE.match(t)):
             continue
-        if by0 >= FOOTER_Y_MIN:
+        if by0 >= footer_y:
             continue
         # Never swallow any caption
         if FIG_CAP_RE.match(t) or TBL_CAP_RE.match(t):
@@ -375,15 +384,16 @@ def find_side_figure_bbox(page: fitz.Page, cap_bbox, all_caps_rects, text_blocks
     to the LEFT or RIGHT of the figure (e.g., Fig. 6.1, 6.10, 15.25, 15.30, 22.7, 22.8, 32.9).
     """
     pw, ph = page.rect.width, page.rect.height
+    footer_y = page_footer_y(page)
     cx0, cy0, cx1, cy1 = cap_bbox
     cap_rect = fitz.Rect(cap_bbox)
 
     # Search BOTH left side of caption and right side of caption
     side_regions = []
     if cx0 > 180:
-        side_regions.append(("side_left", fitz.Rect(10.0, 41.0, cx0 - 3.0, FOOTER_Y_MIN)))
+        side_regions.append(("side_left", fitz.Rect(10.0, 41.0, cx0 - 3.0, footer_y)))
     if cx1 < pw - 180:
-        side_regions.append(("side_right", fitz.Rect(cx1 + 3.0, 41.0, pw - 10.0, FOOTER_Y_MIN)))
+        side_regions.append(("side_right", fitz.Rect(cx1 + 3.0, 41.0, pw - 10.0, footer_y)))
 
     best = None
     best_area = 0.0
@@ -457,7 +467,7 @@ def find_side_figure_bbox(page: fitz.Page, cap_bbox, all_caps_rects, text_blocks
                 continue
             br = fitz.Rect(bx0, by0, bx1, by1)
             t = norm_spaces(btxt)
-            if not t or by1 <= 40.5 or by0 >= FOOTER_Y_MIN:
+            if not t or by1 <= 40.5 or by0 >= footer_y:
                 continue
             if FIG_CAP_RE.match(t) or TBL_CAP_RE.match(t):
                 continue
@@ -483,7 +493,7 @@ def find_side_figure_bbox(page: fitz.Page, cap_bbox, all_caps_rects, text_blocks
             max(8.0, union_r.x0 - 6.0),
             max(41.0, union_r.y0 - 6.0),
             min(srect.x1, union_r.x1 + 6.0),
-            min(FOOTER_Y_MIN, union_r.y1 + 6.0),
+            min(footer_y, union_r.y1 + 6.0),
         )
         area = clamp.width * clamp.height
         if area > best_area:
@@ -501,6 +511,7 @@ def find_next_page_figure_bbox(doc: fitz.Document, pno: int):
     if pno >= len(doc):
         return None
     npage = doc[pno]  # 0-indexed next page
+    nfooter_y = page_footer_y(npage)
     ntxt_blocks = npage.get_text("blocks")
     # Verify next page has NO captions and almost no body prose
     has_cap = any(
@@ -509,7 +520,7 @@ def find_next_page_figure_bbox(doc: fitz.Document, pno: int):
     )
     prose_cnt = sum(
         1 for b in ntxt_blocks
-        if b[6] == 0 and b[1] > 41 and b[3] < FOOTER_Y_MIN and is_body_prose_block(b[4], b[2] - b[0])
+        if b[6] == 0 and b[1] > 41 and b[3] < nfooter_y and is_body_prose_block(b[4], b[2] - b[0])
     )
     if has_cap or prose_cnt > 1:
         return None
@@ -520,11 +531,11 @@ def find_next_page_figure_bbox(doc: fitz.Document, pno: int):
     for r in imgs[1:]:
         u.include_rect(r)
     for b in ntxt_blocks:
-        if b[6] == 0 and b[1] > 41 and b[3] < FOOTER_Y_MIN:
+        if b[6] == 0 and b[1] > 41 and b[3] < nfooter_y:
             t = norm_spaces(b[4])
             if not t.startswith("CHAPTER") and not PAGE_NUM_RE.match(t) and len(t) < 40:
                 u.include_rect(fitz.Rect(b[:4]))
-    return (fitz.Rect(max(8, u.x0 - 8), max(41, u.y0 - 8), min(npage.rect.width - 8, u.x1 + 8), min(FOOTER_Y_MIN, u.y1 + 8))) & npage.rect
+    return (fitz.Rect(max(8, u.x0 - 8), max(41, u.y0 - 8), min(npage.rect.width - 8, u.x1 + 8), min(nfooter_y, u.y1 + 8))) & npage.rect
 
 
 def extract_page_ordered_text(page: fitz.Page, skip_rects, toc_titles_norm):
@@ -535,6 +546,7 @@ def extract_page_ordered_text(page: fitz.Page, skip_rects, toc_titles_norm):
     """
     pw = page.rect.width
     mid_x = pw / 2.0
+    footer_y = page_footer_y(page)
     d = page.get_text("dict")
     items = []
     for b in d.get("blocks", []):
@@ -562,7 +574,7 @@ def extract_page_ordered_text(page: fitz.Page, skip_rects, toc_titles_norm):
         # Skip running headers/footers
         if br.y1 <= 41.0 and (clean.startswith("CHAPTER") or PAGE_NUM_RE.match(clean) or len(clean) < 100 and max_sz < 10.0):
             continue
-        if br.y0 >= FOOTER_Y_MIN:
+        if br.y0 >= footer_y:
             continue
 
         # Always KEEP captions even if touching skip_rects
@@ -575,14 +587,14 @@ def extract_page_ordered_text(page: fitz.Page, skip_rects, toc_titles_norm):
             if inside_fig and not is_body_prose_block(raw_txt, br.width):
                 continue
 
-        # Classify column position
+        # Classify column position (avoid misclassifying 1-column short lines as right column)
         w = br.width
-        if (br.x0 < mid_x - 35 and br.x1 > mid_x + 35) or w > 290:
-            col = 0  # full width
-        elif br.x1 <= mid_x + 18:
-            col = 1  # left
+        if br.x0 >= mid_x - 25.0:
+            col = 2  # right column
+        elif br.x1 <= mid_x + 18.0:
+            col = 1  # left column
         else:
-            col = 2  # right
+            col = 0  # full width (starts left, crosses center)
 
         # Preserve line breaks for tables, references, outlines, lists
         items.append({
@@ -596,6 +608,11 @@ def extract_page_ordered_text(page: fitz.Page, skip_rects, toc_titles_norm):
             "is_fig_cap": bool(FIG_CAP_RE.match(clean)),
             "is_tbl_cap": bool(TBL_CAP_RE.match(clean)),
         })
+
+    # If the page has no genuine right-column blocks, treat it as single-column (top-to-bottom)
+    has_right_col = any(it["col"] == 2 for it in items)
+    if not has_right_col:
+        return sorted(items, key=lambda x: (round(x["rect"].y0, 1), x["rect"].x0))
 
     # Order intelligently: segment vertically at full-width items (e.g. tables, full-width titles/captions)
     # Within each vertical band: left column top-to-bottom, then right column top-to-bottom.
@@ -648,8 +665,12 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
     body_lines.append(f"[[RANGO_PDF: {p_start}-{p_end}]]")
     body_lines.append("")
 
+    seen_fnames = set()
+    claimed_fig_rects_by_page = {}
+
     for pno in range(p_start, p_end + 1):
         page = doc[pno - 1]
+        footer_y = page_footer_y(page)
         raw_blocks = page.get_text("blocks")
 
         # Identify caption blocks on this page
@@ -672,14 +693,17 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
         all_tbl_rects = [c[1] for c in tbl_caps]
 
         # Crop each figure on this page
-        page_fig_rects = []
+        page_fig_rects = list(claimed_fig_rects_by_page.get(pno, []))
         fig_by_label = {}
-        seen_fnames = set()
         for label, fname, html_id, cbbox, ctxt in fig_caps:
             if fname in seen_fnames:
-                # Duplicate label on same page (rare), suffix it
                 stem, ext = fname.rsplit(".", 1)
-                fname = f"{stem}_p{pno}.{ext}"
+                suffix = 2
+                cand = f"{stem}_p{pno}.{ext}"
+                while cand in seen_fnames:
+                    cand = f"{stem}_p{pno}_{suffix}.{ext}"
+                    suffix += 1
+                fname = cand
                 html_id = f"{html_id}-p{pno}"
             seen_fnames.add(fname)
             bbox, col_mode, status = find_figure_bbox(page, cbbox, all_caps_rects, all_tbl_rects, raw_blocks)
@@ -720,7 +744,7 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
                 clip = bbox & used_page.rect
                 pix = used_page.get_pixmap(clip=clip, dpi=DPI, alpha=False)
                 img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                img = mask_header_footer(img, clip, used_blocks)
+                img = mask_header_footer(img, clip, used_blocks, footer_y=page_footer_y(used_page))
                 img = trim_whitespace(img, pad=10, bg_thresh=250)
                 img.save(out_path, optimize=True)
                 fig_entry["bbox"] = [round(v, 1) for v in clip]
@@ -728,6 +752,8 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
                 fig_entry["height_px"] = img.height
                 if used_pno == pno:
                     page_fig_rects.append(clip)
+                else:
+                    claimed_fig_rects_by_page.setdefault(used_pno, []).append(clip)
                 if img.width < 120 or img.height < 80:
                     warnings.append(f"p.{used_pno} {label}: imagen muy pequeña ({img.width}x{img.height}px)")
                 if not status.startswith("OK"):
@@ -736,12 +762,12 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
                 warnings.append(f"p.{pno} {label}: NO SE PUDO RECORTAR ({status})")
 
             figures.append(fig_entry)
-            fig_by_label[label] = fig_entry
+            fig_by_label.setdefault(label, []).append(fig_entry)
 
         # Check for orphan raster images not covered by any cropped figure rect (possible figure continued across page break)
         for info in page.get_image_info(xrefs=False):
             r = fitz.Rect(info["bbox"])
-            if r.width < 40 or r.height < 40 or r.y0 < 15 or r.y1 > FOOTER_Y_MIN:
+            if r.width < 40 or r.height < 40 or r.y0 < 15 or r.y1 > footer_y:
                 continue
             covered = any(r.intersects(fr) for fr in page_fig_rects)
             if not covered:
@@ -749,7 +775,7 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
                 oid = f"orphan_p{pno}_{len(orphan_images)+1}.png"
                 opath = img_dir / oid
                 # expand slightly for nearby labels
-                oc = (fitz.Rect(max(12, r.x0 - 30), max(41, r.y0 - 20), min(page.rect.width - 12, r.x1 + 30), min(FOOTER_Y_MIN, r.y1 + 20))) & page.rect
+                oc = (fitz.Rect(max(12, r.x0 - 30), max(41, r.y0 - 20), min(page.rect.width - 12, r.x1 + 30), min(footer_y, r.y1 + 20))) & page.rect
                 pix = page.get_pixmap(clip=oc, dpi=DPI, alpha=False)
                 img = trim_whitespace(Image.frombytes("RGB", [pix.width, pix.height], pix.samples), pad=10)
                 img.save(opath, optimize=True)
@@ -780,8 +806,9 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
             clean = it["clean"]
             raw = it["raw"]
 
-            # Detect start of References section
-            if not in_references and clean.upper() == "REFERENCES" and pno >= p_start + max(1, (p_end - p_start) // 2):
+            # Detect start of References section (supports 1-page chapters too)
+            min_ref_page = p_start if p_start == p_end else (p_start + max(1, (p_end - p_start) // 2))
+            if not in_references and clean.upper() == "REFERENCES" and pno >= min_ref_page:
                 in_references = True
                 target_list = ref_lines
                 target_list.append(f"[[PAGINA_PDF: {pno}]]")
@@ -794,7 +821,8 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
                     _, _, label, _, _ = fig_key(fm.group(1), fm.group(2))
                 else:
                     label = "?"
-                fe = fig_by_label.get(label, {})
+                fe_list = fig_by_label.get(label, [])
+                fe = fe_list.pop(0) if fe_list else {}
                 rel = fe.get("image_rel", "")
                 dims = f"{fe.get('width_px', 0)}x{fe.get('height_px', 0)}"
                 target_list.append(f"[[FIGURA: {label} | {rel} | {dims}]] {clean}")
@@ -871,22 +899,38 @@ def extract_cover_image(doc: fitz.Document, page_num: int, out_path: Path, dpi: 
 
 
 def detect_chapters(doc: fitz.Document):
-    """Build chapter list from TOC level 1 (numbered first, fallback to all L1 entries, fallback to fixed page chunks)."""
+    """Build chapter list from TOC level 1 (numbered first if >=2 or only entry, fallback to all L1 entries, fallback to fixed page chunks)."""
+    total_pages = len(doc)
+    if total_pages == 0:
+        return []
     toc = doc.get_toc()
-    l1 = [(idx, lvl, t, p) for idx, (lvl, t, p) in enumerate(toc) if lvl == 1]
-    chapters = []
+    l1 = [
+        (idx, lvl, t, max(1, min(total_pages, int(p))))
+        for idx, (lvl, t, p) in enumerate(toc)
+        if lvl == 1 and int(p) >= 1
+    ]
+    numbered = []
+    seen_nums = set()
     for k, (idx, lvl, t, p) in enumerate(l1):
-        m = re.match(r"^(\d+)\s+(.+)$", t)
+        m = re.match(r"^(\d{1,3})\s+(.+)$", t.strip())
         if not m:
             continue
         cnum = int(m.group(1))
+        if cnum == 0 or cnum > 300 or cnum in seen_nums:
+            continue
+        seen_nums.add(cnum)
         ctitle = m.group(2).strip()
-        p_end = l1[k + 1][3] - 1 if k + 1 < len(l1) else len(doc)
+        p_end = l1[k + 1][3] - 1 if k + 1 < len(l1) else total_pages
         next_idx = l1[k + 1][0] if k + 1 < len(l1) else len(toc)
         sub_toc = toc[idx + 1 : next_idx]
-        chapters.append((cnum, ctitle, p, max(p, p_end), sub_toc))
+        numbered.append((cnum, ctitle, p, max(p, p_end), sub_toc))
 
-    if not chapters and l1:
+    # Avoid false positive when a single L1 entry starts with a year/number (e.g. "2024 Guidelines") while many other L1 entries exist
+    if numbered and (len(numbered) >= 2 or len(l1) <= 2):
+        return numbered
+
+    chapters = []
+    if l1:
         skip_re = re.compile(r"^(cover|title page|copyright|contents|preface|contributors|dedication|acknowledgm|index)\b", re.I)
         cnum = 0
         for k, (idx, lvl, t, p) in enumerate(l1):
@@ -894,28 +938,28 @@ def detect_chapters(doc: fitz.Document):
             if skip_re.match(clean_t):
                 continue
             cnum += 1
-            p_end = l1[k + 1][3] - 1 if k + 1 < len(l1) else len(doc)
+            p_end = l1[k + 1][3] - 1 if k + 1 < len(l1) else total_pages
             next_idx = l1[k + 1][0] if k + 1 < len(l1) else len(toc)
             sub_toc = toc[idx + 1 : next_idx]
             chapters.append((cnum, clean_t, p, max(p, p_end), sub_toc))
 
     if not chapters:
         chunk = 25
-        for cnum, p_start in enumerate(range(1, len(doc) + 1, chunk), 1):
-            p_end = min(len(doc), p_start + chunk - 1)
+        for cnum, p_start in enumerate(range(1, total_pages + 1, chunk), 1):
+            p_end = min(total_pages, p_start + chunk - 1)
             chapters.append((cnum, f"Sección {cnum} (p. {p_start}-{p_end})", p_start, p_end, []))
     return chapters
 
 
 def main():
-    global PDF_PATH, OUT_IMG_ROOT, WORK_ROOT, HEADER_Y_MAX, FOOTER_Y_MIN, DPI, SCALE, FIG_CAP_RE, TBL_CAP_RE
+    global PDF_PATH, OUT_IMG_ROOT, WORK_ROOT, HEADER_Y_MAX, FOOTER_Y_MIN, CUSTOM_FOOTER_Y, DPI, SCALE, FIG_CAP_RE, TBL_CAP_RE
     import argparse
     ap = argparse.ArgumentParser(description="Extrae capítulos, texto ordenado, referencias y figuras desde un PDF.")
     ap.add_argument("--libro", default=None, help="Slug del libro bajo libros/<slug>/")
     ap.add_argument("--base-dir", default=None, help="Directorio de trabajo aislado (alternativa a --libro)")
     ap.add_argument("--pdf", default=None, help="Ruta al PDF (si se omite con --libro, busca en libros/<slug>/original/*.pdf)")
     ap.add_argument("--header-y", type=float, default=HEADER_Y_MAX, help="Límite Y superior del encabezado corrido")
-    ap.add_argument("--footer-y", type=float, default=FOOTER_Y_MIN, help="Límite Y inferior del pie de página")
+    ap.add_argument("--footer-y", type=float, default=None, help="Límite Y inferior del pie de página (por defecto dinámico según altura)")
     ap.add_argument("--dpi", type=int, default=DPI, help="Resolución DPI de recorte de figuras")
     ap.add_argument("--fig-re", default=None, help="Regex personalizada para pies de figura")
     ap.add_argument("--tbl-re", default=None, help="Regex personalizada para títulos de tabla")
@@ -927,7 +971,9 @@ def main():
     args = ap.parse_args()
 
     HEADER_Y_MAX = args.header_y
-    FOOTER_Y_MIN = args.footer_y
+    if args.footer_y is not None:
+        FOOTER_Y_MIN = args.footer_y
+        CUSTOM_FOOTER_Y = True
     DPI = args.dpi
     SCALE = DPI / 72.0
     if args.fig_re:
