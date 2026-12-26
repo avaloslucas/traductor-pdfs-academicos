@@ -253,7 +253,14 @@ pub fn segmented_control<T: Copy + PartialEq>(
     changed
 }
 
-pub fn pdf_dropzone(ui: &mut Ui, enabled: bool, file_hovered: bool) -> Response {
+pub fn pdf_dropzone(
+    ui: &mut Ui,
+    enabled: bool,
+    file_hovered: bool,
+    hover_title: &str,
+    idle_title: &str,
+    subtitle: &str,
+) -> Response {
     let desired = vec2(ui.available_width(), 68.0);
     let (rect, resp) = ui.allocate_exact_size(desired, if enabled { Sense::click() } else { Sense::hover() });
     let active = file_hovered || resp.hovered();
@@ -289,18 +296,14 @@ pub fn pdf_dropzone(ui: &mut Ui, enabled: bool, file_hovered: bool) -> Response 
     painter.text(
         pos2(cx, rect.top() + 41.0),
         egui::Align2::CENTER_CENTER,
-        if file_hovered {
-            "Suelta el PDF aquí"
-        } else {
-            "Seleccionar o arrastrar PDF"
-        },
+        if file_hovered { hover_title } else { idle_title },
         FontId::new(12.5, FontFamily::Proportional),
         if active { Color32::WHITE } else { TEXT_PRIMARY },
     );
     painter.text(
         pos2(cx, rect.top() + 56.0),
         egui::Align2::CENTER_CENTER,
-        "El archivo original nunca se modifica ni se borra",
+        subtitle,
         FontId::new(10.5, FontFamily::Proportional),
         TEXT_MUTED,
     );
@@ -310,6 +313,8 @@ pub fn pdf_dropzone(ui: &mut Ui, enabled: bool, file_hovered: bool) -> Response 
 pub fn theme_swatch_card(
     ui: &mut Ui,
     theme: &ThemeSpec,
+    display_name: &str,
+    display_desc: &str,
     selected: bool,
     enabled: bool,
     width: f32,
@@ -383,10 +388,10 @@ pub fn theme_swatch_card(
     painter.text(
         pos2(rect.left() + 8.0, rect.bottom() - 12.0),
         egui::Align2::LEFT_CENTER,
-        theme.name,
+        display_name,
         FontId::new(11.0, FontFamily::Proportional),
         if selected { Color32::WHITE } else { TEXT_PRIMARY },
     );
 
-    resp.on_hover_text(format!("{}\n{}", theme.name, theme.desc))
+    resp.on_hover_text(format!("{display_name}\n{display_desc}"))
 }

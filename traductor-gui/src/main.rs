@@ -1,13 +1,20 @@
 mod config;
 mod detect;
+mod i18n;
 mod llm;
 mod pipeline;
 mod runtime;
 mod ui_kit;
 mod updater;
 
-use crate::config::{AppConfig, CoverMode, ImageCompression, ProviderKind, THEMES};
+use crate::config::{
+    AppConfig, CoverMode, ImageCompression, ProcessingMode, ProviderKind, UiLanguage, THEMES,
+};
 use crate::detect::{detect_installed_ai, quick_detect_summary, DetectedBackend, DetectionReport};
+use crate::i18n::{
+    app_title, compression_label, compression_short, default_kicker, is_default_kicker, mode_cta,
+    phase_label, provider_long, provider_short, t, theme_desc, theme_name,
+};
 use crate::llm::{CancelSignal, LlmClient};
 use crate::pipeline::{
     inspect_pdf, run_pipeline, JobRequest, PdfInspectInfo, PhaseId, PhaseStatus, PipelineEvent,
@@ -18,7 +25,9 @@ use crate::updater::{
     check_github_release, current_appimage_path, download_and_install_release,
     install_appimage_file, ReleaseInfo,
 };
-use eframe::egui::{self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2,
+};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -83,6 +92,7 @@ struct TraductorApp {
     // Running pipeline state & progress window
     running: bool,
     cancelling: bool,
+    active_job_mode: ProcessingMode,
     show_progress_window: bool,
     has_progress_session: bool,
     cancel_signal: CancelSignal,
@@ -118,11 +128,19 @@ impl TraductorApp {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("No se pudo iniciar Tokio");
+            .expect("Failed to initialize Tokio runtime");
         let mut cfg = AppConfig::load();
         cfg.ui_zoom = cfg.ui_zoom.clamp(0.7, 2.0);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         cc.egui_ctx.set_zoom_factor(cfg.ui_zoom);
+        let init_lang = cfg.ui_language;
+        let init_mode = cfg.processing_mode;
+        cc.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                "{} v{APP_VERSION}",
+                app_title(init_lang)
+            )));
+
         let paths = RuntimePaths::discover();
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
 
@@ -139,7 +157,7 @@ impl TraductorApp {
             inspect_error: None,
             book_title: String::new(),
             book_subtitle: String::new(),
-            book_kicker: "Edición Académica en Español".to_string(),
+            book_kicker: default_kicker(init_lang, init_mode).to_string(),
             cover_page: 1,
             last_inspected_cover_page: 1,
             custom_cover_path: None,
@@ -158,6 +176,7 @@ impl TraductorApp {
             testing_connection: false,
             running: false,
             cancelling: false,
+            active_job_mode: init_mode,
             show_progress_window: false,
             has_progress_session: false,
             cancel_signal: CancelSignal::new(),
@@ -189,6 +208,32 @@ impl TraductorApp {
         }
         app.trigger_ai_detection();
         app
+    }
+
+    fn lang(&self) -> UiLanguage {
+        self.cfg.ui_language
+    }
+
+    fn set_language(&mut self, ctx: &egui::Context, next: UiLanguage) {
+        if self.cfg.ui_language == next {
+            return;
+        }
+        self.cfg.ui_language = next;
+        if is_default_kicker(&self.book_kicker) {
+            self.book_kicker = default_kicker(next, self.cfg.processing_mode).to_string();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "{} v{APP_VERSION}",
+            app_title(next)
+        )));
+        self.mark_cfg_dirty();
+    }
+
+    fn sync_default_kicker(&mut self) {
+        if is_default_kicker(&self.book_kicker) {
+            self.book_kicker =
+                default_kicker(self.cfg.ui_language, self.cfg.processing_mode).to_string();
+        }
     }
 
     fn push_log(&mut self, line: String) {
@@ -279,15 +324,25 @@ impl TraductorApp {
         });
     }
 
-    fn load_preview_texture(&mut self, ctx: &egui::Context, img_path: &Path, force: bool) -> Result<(), String> {
+    fn load_preview_texture(
+        &mut self,
+        ctx: &egui::Context,
+        img_path: &Path,
+        force: bool,
+    ) -> Result<(), String> {
         if !force
             && self.cover_texture_source.as_deref() == Some(img_path)
             && self.cover_texture.is_some()
         {
             return Ok(());
         }
-        let dyn_img = image::open(img_path)
-            .map_err(|e| format!("Imagen de portada inválida: {e}"))?;
+        let lang = self.lang();
+        let dyn_img = image::open(img_path).map_err(|e| {
+            format!(
+                "{}: {e}",
+                t(lang, "Imagen de portada inválida", "Invalid cover image")
+            )
+        })?;
         let thumb = dyn_img.thumbnail(240, 320).to_rgba8();
         let size = [thumb.width() as usize, thumb.height() as usize];
         let color_image = ColorImage::from_rgba_unmultiplied(size, &thumb.into_raw());
@@ -301,17 +356,21 @@ impl TraductorApp {
         let Some(res) = self.ready_result.clone() else {
             return;
         };
+        let lang = self.lang();
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Guardar HTML en tu colección")
+            .set_title(t(
+                lang,
+                "Guardar HTML en tu colección",
+                "Save HTML to your collection",
+            ))
             .set_file_name(&res.suggested_filename)
-            .add_filter("Libro HTML", &["html", "htm"]);
+            .add_filter(t(lang, "Libro HTML", "HTML Book"), &["html", "htm"]);
         if let Some(dir) = &self.cfg.last_save_dir {
             if dir.is_dir() {
                 dialog = dialog.set_directory(dir);
             }
         }
         if let Some(mut dest) = dialog.save_file() {
-            // Preserve dots in book titles (e.g. "3.ª ed.") while guaranteeing .html suffix
             let has_html_ext = dest
                 .extension()
                 .and_then(|e| e.to_str())
@@ -329,28 +388,44 @@ impl TraductorApp {
                         self.cfg.save();
                     }
                     self.saved_html_path = Some(dest.clone());
-                    self.save_feedback = Some((true, format!("Guardado en {}", dest.display())));
-                    self.push_log(format!("HTML guardado en: {}", dest.display()));
+                    self.save_feedback = Some((
+                        true,
+                        format!("{} {}", t(lang, "Guardado en", "Saved to"), dest.display()),
+                    ));
+                    self.push_log(format!(
+                        "{}: {}",
+                        t(lang, "HTML guardado en", "HTML saved to"),
+                        dest.display()
+                    ));
                 }
                 Err(e) => {
-                    self.save_feedback = Some((false, format!("Error al guardar: {e}")));
+                    self.save_feedback = Some((
+                        false,
+                        format!("{}: {e}", t(lang, "Error al guardar", "Save error")),
+                    ));
                 }
             }
         } else {
             self.save_feedback = Some((
                 false,
-                "Guardado cancelado. Usa «Guardar HTML...» cuando quieras.".to_string(),
+                t(
+                    lang,
+                    "Guardado cancelado. Usa «Guardar HTML...» cuando quieras.",
+                    "Save cancelled. Click \"Save HTML...\" whenever you're ready.",
+                )
+                .to_string(),
             ));
         }
     }
 
-    fn start_translation(&mut self) {
+    fn start_processing(&mut self) {
         let Some(pdf_path) = self.pdf_path.clone() else {
             return;
         };
         let Ok(paths) = self.paths.clone() else {
             return;
         };
+        let lang = self.lang();
         self.cfg.save();
         self.cfg_dirty_since = None;
 
@@ -360,10 +435,11 @@ impl TraductorApp {
         self.pipeline_rx = Some(rx);
         self.running = true;
         self.cancelling = false;
+        self.active_job_mode = self.cfg.processing_mode;
         self.show_progress_window = true;
         self.has_progress_session = true;
         self.progress = 0.02;
-        self.stage_title = "Iniciando...".to_string();
+        self.stage_title = t(lang, "Iniciando...", "Starting...").to_string();
         self.started_at = Some(Instant::now());
         self.finished_elapsed = None;
         self.translate_started_at = None;
@@ -379,7 +455,7 @@ impl TraductorApp {
             pdf_path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("Libro traducido")
+                .unwrap_or(t(lang, "Documento HTML", "HTML Document"))
                 .to_string()
         } else {
             self.book_title.trim().to_string()
@@ -395,13 +471,15 @@ impl TraductorApp {
             custom_cover_path: self.custom_cover_path.clone(),
             show_ecg_line: self.cfg.show_ecg_line,
             default_theme: self.cfg.default_theme.clone(),
-            include_guidelines: self.cfg.include_guidelines,
+            include_guidelines: self.cfg.include_guidelines && self.cfg.processing_mode.uses_ai(),
             custom_guidelines_path: self.custom_guidelines_path.clone(),
             chapter_range_expr: self.chapter_range_expr.clone(),
             dpi: self.cfg.dpi,
             compression: self.cfg.compression,
             concurrency: self.cfg.concurrency,
             resume_existing: self.cfg.resume_existing,
+            processing_mode: self.cfg.processing_mode,
+            ui_language: lang,
             config: self.cfg.clone(),
             detected_backend: self.resolved_detected_backend(),
         };
@@ -414,12 +492,13 @@ impl TraductorApp {
     fn request_cancel(&mut self) {
         if self.running && !self.cancelling {
             self.cancelling = true;
-            self.stage_title = "Cancelando...".to_string();
+            self.stage_title = t(self.lang(), "Cancelando...", "Cancelling...").to_string();
             self.cancel_signal.cancel();
         }
     }
 
     fn poll_async(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
         while let Ok(msg) = self.ui_rx.try_recv() {
             match msg {
                 AsyncUiMsg::Inspected {
@@ -443,7 +522,8 @@ impl TraductorApp {
                             }
                             if self.custom_cover_path.is_none() {
                                 if let Some(cp) = &info.cover_preview {
-                                    let _ = self.load_preview_texture(ctx, Path::new(&cp.file), true);
+                                    let _ =
+                                        self.load_preview_texture(ctx, Path::new(&cp.file), true);
                                 }
                             }
                             self.pdf_info = Some(info);
@@ -471,7 +551,11 @@ impl TraductorApp {
                         self.ollama_models = models;
                         self.connection_status = Some((
                             true,
-                            format!("{} modelos en Ollama", self.ollama_models.len()),
+                            format!(
+                                "{} {}",
+                                self.ollama_models.len(),
+                                t(lang, "modelos en Ollama", "models in Ollama")
+                            ),
                         ));
                     }
                     Err(e) => {
@@ -489,7 +573,11 @@ impl TraductorApp {
                         self.lmstudio_models = models;
                         self.connection_status = Some((
                             true,
-                            format!("{} modelos en LM Studio", self.lmstudio_models.len()),
+                            format!(
+                                "{} {}",
+                                self.lmstudio_models.len(),
+                                t(lang, "modelos en LM Studio", "models in LM Studio")
+                            ),
                         ));
                     }
                     Err(e) => {
@@ -506,9 +594,21 @@ impl TraductorApp {
                     match res {
                         Ok(info) => {
                             let msg = if info.is_newer {
-                                format!("Nueva versión disponible: {} ({})", info.tag, info.asset_name)
+                                format!(
+                                    "{}: {} ({})",
+                                    t(lang, "Nueva versión disponible", "New version available"),
+                                    info.tag,
+                                    info.asset_name
+                                )
                             } else {
-                                format!("Ya tienes la última versión (v{APP_VERSION}).")
+                                format!(
+                                    "{} (v{APP_VERSION}).",
+                                    t(
+                                        lang,
+                                        "Ya tienes la última versión",
+                                        "You already have the latest version"
+                                    )
+                                )
                             };
                             self.updater_status = Some((true, msg));
                             self.latest_release = Some(info);
@@ -573,8 +673,11 @@ impl TraductorApp {
                             self.finished_elapsed = Some(st.elapsed());
                         }
                         self.stage_title = format!(
-                            "Listo · {:.1} MB · {} caps",
-                            result.size_mb, result.chapters_done
+                            "{} · {:.1} MB · {} {}",
+                            t(lang, "Listo", "Ready"),
+                            result.size_mb,
+                            result.chapters_done,
+                            t(lang, "caps", "chaps")
                         );
                         self.ready_result = Some(result);
                         finished = true;
@@ -592,7 +695,8 @@ impl TraductorApp {
                             }
                         }
                         self.error_message = Some(err.clone());
-                        self.stage_title = "Error en la traducción".to_string();
+                        self.stage_title =
+                            t(lang, "Error en el proceso", "Processing error").to_string();
                         if self.logs.len() >= MAX_LOGS {
                             self.logs.pop_front();
                         }
@@ -605,11 +709,17 @@ impl TraductorApp {
                         if let Some(st) = self.started_at {
                             self.finished_elapsed = Some(st.elapsed());
                         }
-                        self.stage_title = "Cancelado (puedes reanudar)".to_string();
+                        self.stage_title = t(
+                            lang,
+                            "Cancelado (puedes reanudar)",
+                            "Cancelled (you can resume)",
+                        )
+                        .to_string();
                         if self.logs.len() >= MAX_LOGS {
                             self.logs.pop_front();
                         }
-                        self.logs.push_back("Proceso cancelado.".to_string());
+                        self.logs
+                            .push_back(t(lang, "Proceso cancelado.", "Process cancelled.").to_string());
                         finished = true;
                     }
                 }
@@ -660,12 +770,11 @@ impl TraductorApp {
             } else if i.key_pressed(egui::Key::Num0) {
                 do_reset = true;
             } else {
-                // Fallback for layouts where Ctrl+'+' emits Text event instead of Key::Plus
                 for ev in &i.events {
-                    if let egui::Event::Text(t) = ev {
-                        if t == "+" {
+                    if let egui::Event::Text(txt) = ev {
+                        if txt == "+" {
                             step = 1;
-                        } else if t == "-" {
+                        } else if txt == "-" {
                             step = -1;
                         }
                     }
@@ -709,19 +818,24 @@ impl TraductorApp {
     }
 
     fn current_theme_name(&self) -> &'static str {
-        THEMES
-            .iter()
-            .find(|t| t.id == self.cfg.default_theme)
-            .map(|t| t.name)
-            .unwrap_or("Claro clínico")
+        theme_name(self.lang(), &self.cfg.default_theme)
     }
 
     fn render_theme_grid(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
         ui.horizontal(|ui| {
-            ui_kit::section_title(ui, "Tema de lectura");
+            ui_kit::section_title(ui, t(lang, "Tema de lectura", "Reading theme"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(self.current_theme_name()).small().color(ui_kit::TEXT_SECONDARY))
-                    .on_hover_text("El HTML final incluye un selector para cambiar entre los 12 temas");
+                ui.label(
+                    RichText::new(self.current_theme_name())
+                        .small()
+                        .color(ui_kit::TEXT_SECONDARY),
+                )
+                .on_hover_text(t(
+                    lang,
+                    "El HTML final incluye un selector para cambiar entre los 12 temas",
+                    "The output HTML includes a switcher for all 12 themes",
+                ));
             });
         });
         ui.add_space(6.0);
@@ -729,15 +843,23 @@ impl TraductorApp {
         let cols = 4;
         let spacing = 7.0;
         let cell_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(84.0);
-        egui::Grid::new("theme_grid_4x2")
+        egui::Grid::new("theme_grid_4x3")
             .num_columns(cols)
             .spacing([spacing, spacing])
             .show(ui, |ui| {
-                for (i, t) in THEMES.iter().enumerate() {
-                    let selected = self.cfg.default_theme == t.id;
-                    let resp = ui_kit::theme_swatch_card(ui, t, selected, !self.running, cell_w);
+                for (i, spec) in THEMES.iter().enumerate() {
+                    let selected = self.cfg.default_theme == spec.id;
+                    let resp = ui_kit::theme_swatch_card(
+                        ui,
+                        spec,
+                        theme_name(lang, spec.id),
+                        theme_desc(lang, spec.id),
+                        selected,
+                        !self.running,
+                        cell_w,
+                    );
                     if resp.clicked() && !self.running {
-                        self.cfg.default_theme = t.id.to_string();
+                        self.cfg.default_theme = spec.id.to_string();
                         self.mark_cfg_dirty();
                     }
                     if i % cols == cols - 1 {
@@ -751,12 +873,15 @@ impl TraductorApp {
         if !self.show_progress_window {
             return;
         }
+        let lang = self.lang();
+        let job_mode = self.active_job_mode;
         let mut open = self.show_progress_window;
         let mut hide_clicked = false;
         let mut trigger_save = false;
         let mut trigger_cancel = false;
 
-        egui::Window::new("Progreso")
+        egui::Window::new(t(lang, "Progreso", "Progress"))
+            .id(egui::Id::new("progress_modal_win"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -767,7 +892,7 @@ impl TraductorApp {
                 // Header: Title + Elapsed + ETA
                 ui.horizontal(|ui| {
                     let title = if self.book_title.trim().is_empty() {
-                        "Documento PDF".to_string()
+                        t(lang, "Documento PDF", "PDF Document").to_string()
                     } else {
                         self.book_title.clone()
                     };
@@ -793,17 +918,26 @@ impl TraductorApp {
                             let remaining = self
                                 .unit_progress
                                 .iter()
-                                .filter(|u| matches!(u.status, UnitStatus::Pending | UnitStatus::Running))
+                                .filter(|u| {
+                                    matches!(u.status, UnitStatus::Pending | UnitStatus::Running)
+                                })
                                 .count();
                             if fresh_done > 0 && remaining > 0 {
                                 if let Some(t_start) = self.translate_started_at {
-                                    let per_unit = t_start.elapsed().as_secs_f64() / fresh_done as f64;
-                                    let eta = Duration::from_secs_f64((per_unit * remaining as f64).max(1.0));
+                                    let per_unit =
+                                        t_start.elapsed().as_secs_f64() / fresh_done as f64;
+                                    let eta = Duration::from_secs_f64(
+                                        (per_unit * remaining as f64).max(1.0),
+                                    );
                                     ui.label(
-                                        RichText::new(format!("~{} rest. ·", Self::format_duration(eta)))
-                                            .monospace()
-                                            .small()
-                                            .color(ui_kit::ACCENT),
+                                        RichText::new(format!(
+                                            "~{} {} ·",
+                                            Self::format_duration(eta),
+                                            t(lang, "rest.", "left")
+                                        ))
+                                        .monospace()
+                                        .small()
+                                        .color(ui_kit::ACCENT),
                                     );
                                 }
                             }
@@ -813,10 +947,13 @@ impl TraductorApp {
 
                 ui.add_space(6.0);
 
-                // Stage label + percentage + slim bar
                 let pct = (self.progress * 100.0).clamp(0.0, 100.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.stage_title).small().color(ui_kit::TEXT_SECONDARY));
+                    ui.label(
+                        RichText::new(&self.stage_title)
+                            .small()
+                            .color(ui_kit::TEXT_SECONDARY),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(format!("{pct:.0}%")).monospace().strong());
                     });
@@ -847,8 +984,12 @@ impl TraductorApp {
                             .show(ui, |ui| {
                                 for (idx, phase) in PhaseId::ALL.iter().enumerate() {
                                     let st = self.phase_states[phase.index()];
+                                    let lbl = phase_label(lang, *phase, job_mode);
                                     let (bg, border) = if st == PhaseStatus::Active {
-                                        (ui_kit::ACCENT_SOFT.gamma_multiply(0.55), Stroke::new(1.0, ui_kit::ACCENT))
+                                        (
+                                            ui_kit::ACCENT_SOFT.gamma_multiply(0.55),
+                                            Stroke::new(1.0, ui_kit::ACCENT),
+                                        )
                                     } else {
                                         (Color32::TRANSPARENT, Stroke::NONE)
                                     };
@@ -859,28 +1000,47 @@ impl TraductorApp {
                                         .inner_margin(Margin::symmetric(6, 3))
                                         .show(ui, |ui| {
                                             ui.set_min_width(col_w - 12.0);
-                                            ui.horizontal(|ui| {
-                                                match st {
-                                                    PhaseStatus::Pending => {
-                                                        ui_kit::icon_pending_ring(ui);
-                                                        ui.label(RichText::new(phase.label()).small().color(ui_kit::TEXT_MUTED));
-                                                    }
-                                                    PhaseStatus::Active => {
-                                                        ui.spinner();
-                                                        ui.label(RichText::new(phase.label()).small().strong().color(Color32::WHITE));
-                                                    }
-                                                    PhaseStatus::Done => {
-                                                        ui_kit::icon_check(ui, ui_kit::OK);
-                                                        ui.label(RichText::new(phase.label()).small().color(ui_kit::OK));
-                                                    }
-                                                    PhaseStatus::Skipped => {
-                                                        ui_kit::icon_dash(ui, ui_kit::TEXT_MUTED);
-                                                        ui.label(RichText::new(phase.label()).small().color(ui_kit::TEXT_MUTED));
-                                                    }
-                                                    PhaseStatus::Error => {
-                                                        ui_kit::icon_cross(ui, ui_kit::ERR);
-                                                        ui.label(RichText::new(phase.label()).small().color(ui_kit::ERR));
-                                                    }
+                                            ui.horizontal(|ui| match st {
+                                                PhaseStatus::Pending => {
+                                                    ui_kit::icon_pending_ring(ui);
+                                                    ui.label(
+                                                        RichText::new(lbl)
+                                                            .small()
+                                                            .color(ui_kit::TEXT_MUTED),
+                                                    );
+                                                }
+                                                PhaseStatus::Active => {
+                                                    ui.spinner();
+                                                    ui.label(
+                                                        RichText::new(lbl)
+                                                            .small()
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    );
+                                                }
+                                                PhaseStatus::Done => {
+                                                    ui_kit::icon_check(ui, ui_kit::OK);
+                                                    ui.label(
+                                                        RichText::new(lbl)
+                                                            .small()
+                                                            .color(ui_kit::OK),
+                                                    );
+                                                }
+                                                PhaseStatus::Skipped => {
+                                                    ui_kit::icon_dash(ui, ui_kit::TEXT_MUTED);
+                                                    ui.label(
+                                                        RichText::new(lbl)
+                                                            .small()
+                                                            .color(ui_kit::TEXT_MUTED),
+                                                    );
+                                                }
+                                                PhaseStatus::Error => {
+                                                    ui_kit::icon_cross(ui, ui_kit::ERR);
+                                                    ui.label(
+                                                        RichText::new(lbl)
+                                                            .small()
+                                                            .color(ui_kit::ERR),
+                                                    );
                                                 }
                                             });
                                         });
@@ -893,7 +1053,6 @@ impl TraductorApp {
 
                 ui.add_space(8.0);
 
-                // Calm Error / Ready banner
                 if let Some(err) = &self.error_message {
                     egui::Frame::NONE
                         .fill(ui_kit::ERR_BG)
@@ -920,8 +1079,11 @@ impl TraductorApp {
                                 ui_kit::icon_check(ui, ui_kit::OK);
                                 ui.label(
                                     RichText::new(format!(
-                                        "HTML generado · {:.1} MB · {} capítulos",
-                                        res.size_mb, res.chapters_done
+                                        "{} · {:.1} MB · {} {}",
+                                        t(lang, "HTML generado", "HTML generated"),
+                                        res.size_mb,
+                                        res.chapters_done,
+                                        t(lang, "capítulos", "chapters")
                                     ))
                                     .strong()
                                     .small()
@@ -947,7 +1109,12 @@ impl TraductorApp {
                     .filter(|u| matches!(u.status, UnitStatus::Done | UnitStatus::Resumed))
                     .count();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Capítulos").strong().small().color(ui_kit::TEXT_SECONDARY));
+                    ui.label(
+                        RichText::new(t(lang, "Capítulos", "Chapters"))
+                            .strong()
+                            .small()
+                            .color(ui_kit::TEXT_SECONDARY),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if total_u > 0 {
                             ui.label(
@@ -961,6 +1128,12 @@ impl TraductorApp {
                 });
                 ui.add_space(4.0);
 
+                let running_word = match job_mode {
+                    ProcessingMode::TranslateEs => t(lang, "Traduciendo", "Translating"),
+                    ProcessingMode::DirectHtmlNoAi => t(lang, "Convirtiendo", "Converting"),
+                    ProcessingMode::FormatWithAiOriginal => t(lang, "Maquetando", "Formatting"),
+                };
+
                 egui::Frame::NONE
                     .fill(ui_kit::BG_INPUT)
                     .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
@@ -973,9 +1146,13 @@ impl TraductorApp {
                             .show(ui, |ui| {
                                 if self.unit_progress.is_empty() {
                                     ui.label(
-                                        RichText::new("Extrayendo estructura del PDF...")
-                                            .small()
-                                            .color(ui_kit::TEXT_MUTED),
+                                        RichText::new(t(
+                                            lang,
+                                            "Extrayendo estructura del PDF...",
+                                            "Extracting PDF structure...",
+                                        ))
+                                        .small()
+                                        .color(ui_kit::TEXT_MUTED),
                                     );
                                 } else {
                                     egui::Grid::new("units_table")
@@ -985,7 +1162,10 @@ impl TraductorApp {
                                         .show(ui, |ui| {
                                             for u in &self.unit_progress {
                                                 let cap_lbl = if u.total_parts > 1 {
-                                                    format!("{:02}·{}/{}", u.cap, u.part, u.total_parts)
+                                                    format!(
+                                                        "{:02}·{}/{}",
+                                                        u.cap, u.part, u.total_parts
+                                                    )
                                                 } else {
                                                     format!("{:02}", u.cap)
                                                 };
@@ -995,29 +1175,61 @@ impl TraductorApp {
                                                         .small()
                                                         .color(ui_kit::TEXT_MUTED),
                                                 );
-                                                let short_t: String = u.title_en.chars().take(40).collect();
+                                                let short_t: String =
+                                                    u.title_en.chars().take(40).collect();
                                                 ui.label(RichText::new(short_t).small())
                                                     .on_hover_text(&u.title_en);
                                                 ui.horizontal(|ui| match u.status {
                                                     UnitStatus::Pending => {
                                                         ui_kit::icon_pending_ring(ui);
-                                                        ui.label(RichText::new("Pendiente").small().color(ui_kit::TEXT_MUTED));
+                                                        ui.label(
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "Pendiente",
+                                                                "Pending",
+                                                            ))
+                                                            .small()
+                                                            .color(ui_kit::TEXT_MUTED),
+                                                        );
                                                     }
                                                     UnitStatus::Running => {
                                                         ui.spinner();
-                                                        ui.label(RichText::new("Traduciendo").small().strong().color(ui_kit::ACCENT));
+                                                        ui.label(
+                                                            RichText::new(running_word)
+                                                                .small()
+                                                                .strong()
+                                                                .color(ui_kit::ACCENT),
+                                                        );
                                                     }
                                                     UnitStatus::Done => {
                                                         ui_kit::icon_check(ui, ui_kit::OK);
-                                                        ui.label(RichText::new("Listo").small().color(ui_kit::OK));
+                                                        ui.label(
+                                                            RichText::new(t(
+                                                                lang, "Listo", "Done",
+                                                            ))
+                                                            .small()
+                                                            .color(ui_kit::OK),
+                                                        );
                                                     }
                                                     UnitStatus::Resumed => {
                                                         ui_kit::icon_resumed(ui, ui_kit::TEAL);
-                                                        ui.label(RichText::new("Reanudado").small().color(ui_kit::TEAL));
+                                                        ui.label(
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "Reanudado",
+                                                                "Resumed",
+                                                            ))
+                                                            .small()
+                                                            .color(ui_kit::TEAL),
+                                                        );
                                                     }
                                                     UnitStatus::Error => {
                                                         ui_kit::icon_cross(ui, ui_kit::ERR);
-                                                        ui.label(RichText::new("Error").small().color(ui_kit::ERR));
+                                                        ui.label(
+                                                            RichText::new("Error")
+                                                                .small()
+                                                                .color(ui_kit::ERR),
+                                                        );
                                                     }
                                                 });
                                                 ui.label(
@@ -1035,48 +1247,62 @@ impl TraductorApp {
                 ui.add_space(6.0);
 
                 // Collapsible virtualized technical log
-                let log_header = format!("Registro técnico ({})", self.logs.len());
-                egui::CollapsingHeader::new(RichText::new(log_header).small().color(ui_kit::TEXT_SECONDARY))
-                    .id_salt("progress_log_collapse")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui_kit::ghost_button(ui, !self.logs.is_empty(), "Copiar").clicked() {
-                                    let joined: String = self
-                                        .logs
-                                        .iter()
-                                        .cloned()
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    ctx.copy_text(joined);
-                                }
-                            });
+                let log_header = format!(
+                    "{} ({})",
+                    t(lang, "Registro técnico", "Technical log"),
+                    self.logs.len()
+                );
+                egui::CollapsingHeader::new(
+                    RichText::new(log_header)
+                        .small()
+                        .color(ui_kit::TEXT_SECONDARY),
+                )
+                .id_salt("progress_log_collapse")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui_kit::ghost_button(
+                                ui,
+                                !self.logs.is_empty(),
+                                t(lang, "Copiar", "Copy"),
+                            )
+                            .clicked()
+                            {
+                                let joined: String = self
+                                    .logs
+                                    .iter()
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                ctx.copy_text(joined);
+                            }
                         });
-                        egui::Frame::NONE
-                            .fill(ui_kit::BG_INPUT)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::same(6))
-                            .show(ui, |ui| {
-                                let total_rows = self.logs.len();
-                                egui::ScrollArea::vertical()
-                                    .id_salt("progress_win_log")
-                                    .max_height(120.0)
-                                    .stick_to_bottom(true)
-                                    .show_rows(ui, 15.0, total_rows, |ui, range| {
-                                        for idx in range {
-                                            if let Some(line) = self.logs.get(idx) {
-                                                ui.label(
-                                                    RichText::new(line)
-                                                        .monospace()
-                                                        .size(10.5)
-                                                        .color(ui_kit::TEXT_SECONDARY),
-                                                );
-                                            }
-                                        }
-                                    });
-                            });
                     });
+                    egui::Frame::NONE
+                        .fill(ui_kit::BG_INPUT)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            let total_rows = self.logs.len();
+                            egui::ScrollArea::vertical()
+                                .id_salt("progress_win_log")
+                                .max_height(120.0)
+                                .stick_to_bottom(true)
+                                .show_rows(ui, 15.0, total_rows, |ui, range| {
+                                    for idx in range {
+                                        if let Some(line) = self.logs.get(idx) {
+                                            ui.label(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(ui_kit::TEXT_SECONDARY),
+                                            );
+                                        }
+                                    }
+                                });
+                        });
+                });
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -1085,20 +1311,35 @@ impl TraductorApp {
                 // Window footer
                 ui.horizontal(|ui| {
                     if self.running {
-                        let lbl = if self.cancelling { "Cancelando..." } else { "Cancelar" };
+                        let lbl = if self.cancelling {
+                            t(lang, "Cancelando...", "Cancelling...")
+                        } else {
+                            t(lang, "Cancelar", "Cancel")
+                        };
                         if ui_kit::danger_button(ui, !self.cancelling, lbl).clicked() {
                             trigger_cancel = true;
                         }
                     } else if self.ready_result.is_some() {
-                        if ui_kit::primary_button(ui, true, "Guardar HTML...", Vec2::new(135.0, 28.0)).clicked() {
+                        if ui_kit::primary_button(
+                            ui,
+                            true,
+                            t(lang, "Guardar HTML...", "Save HTML..."),
+                            Vec2::new(135.0, 28.0),
+                        )
+                        .clicked()
+                        {
                             trigger_save = true;
                         }
                         if let Some(saved) = &self.saved_html_path {
-                            if ui_kit::secondary_button(ui, true, "Abrir HTML").clicked() {
+                            if ui_kit::secondary_button(ui, true, t(lang, "Abrir HTML", "Open HTML"))
+                                .clicked()
+                            {
                                 let _ = open::that(saved);
                             }
                             if let Some(dir) = saved.parent() {
-                                if ui_kit::secondary_button(ui, true, "Carpeta").clicked() {
+                                if ui_kit::secondary_button(ui, true, t(lang, "Carpeta", "Folder"))
+                                    .clicked()
+                                {
                                     let _ = open::that(dir);
                                 }
                             }
@@ -1106,7 +1347,7 @@ impl TraductorApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::ghost_button(ui, true, "Ocultar").clicked() {
+                        if ui_kit::ghost_button(ui, true, t(lang, "Ocultar", "Hide")).clicked() {
                             hide_clicked = true;
                         }
                     });
@@ -1126,13 +1367,15 @@ impl TraductorApp {
         if !self.show_about_window {
             return;
         }
+        let lang = self.lang();
         let mut open = self.show_about_window;
         let mut close_clicked = false;
         let mut trigger_check = false;
         let mut trigger_install_local = false;
         let mut trigger_download_update = false;
 
-        egui::Window::new("Acerca de")
+        egui::Window::new(t(lang, "Acerca de", "About"))
+            .id(egui::Id::new("about_modal_win"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1141,7 +1384,7 @@ impl TraductorApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Traductor PDF a HTML")
+                        RichText::new(app_title(lang))
                             .strong()
                             .size(16.0)
                             .color(ui_kit::TEXT_PRIMARY),
@@ -1162,9 +1405,13 @@ impl TraductorApp {
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Convierte libros y documentos PDF en ediciones HTML autocontenidas con figuras, tablas, 12 temas editoriales y guías clínicas.")
-                        .small()
-                        .color(ui_kit::TEXT_SECONDARY),
+                    RichText::new(t(
+                        lang,
+                        "Convierte y traduce libros o PDFs a ediciones HTML autocontenidas con figuras, tablas, 12 temas editoriales y guías clínicas.",
+                        "Converts and translates books or PDFs into self-contained HTML editions with cropped figures, tables, 12 editorial themes, and clinical guidelines.",
+                    ))
+                    .small()
+                    .color(ui_kit::TEXT_SECONDARY),
                 );
 
                 ui.add_space(10.0);
@@ -1180,18 +1427,47 @@ impl TraductorApp {
                             .num_columns(2)
                             .spacing([12.0, 6.0])
                             .show(ui, |ui| {
-                                ui.label(RichText::new("Autor").small().color(ui_kit::TEXT_MUTED));
-                                ui.label(RichText::new(APP_AUTHOR).strong().color(ui_kit::TEXT_PRIMARY));
+                                ui.label(
+                                    RichText::new(t(lang, "Autor", "Author"))
+                                        .small()
+                                        .color(ui_kit::TEXT_MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(APP_AUTHOR)
+                                        .strong()
+                                        .color(ui_kit::TEXT_PRIMARY),
+                                );
                                 ui.end_row();
 
-                                ui.label(RichText::new("Correo").small().color(ui_kit::TEXT_MUTED));
+                                ui.label(
+                                    RichText::new(t(lang, "Correo", "Email"))
+                                        .small()
+                                        .color(ui_kit::TEXT_MUTED),
+                                );
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(APP_EMAIL).monospace().small().color(ui_kit::ACCENT));
-                                    if ui_kit::ghost_button(ui, true, "Copiar").clicked() {
+                                    ui.label(
+                                        RichText::new(APP_EMAIL)
+                                            .monospace()
+                                            .small()
+                                            .color(ui_kit::ACCENT),
+                                    );
+                                    if ui_kit::ghost_button(ui, true, t(lang, "Copiar", "Copy"))
+                                        .clicked()
+                                    {
                                         ctx.copy_text(APP_EMAIL.to_string());
-                                        self.updater_status = Some((true, "Correo copiado al portapapeles.".to_string()));
+                                        self.updater_status = Some((
+                                            true,
+                                            t(
+                                                lang,
+                                                "Correo copiado al portapapeles.",
+                                                "Email copied to clipboard.",
+                                            )
+                                            .to_string(),
+                                        ));
                                     }
-                                    if ui_kit::ghost_button(ui, true, "Escribir").clicked() {
+                                    if ui_kit::ghost_button(ui, true, t(lang, "Escribir", "Email"))
+                                        .clicked()
+                                    {
                                         let _ = open::that(format!("mailto:{APP_EMAIL}"));
                                     }
                                 });
@@ -1209,21 +1485,29 @@ impl TraductorApp {
                     .inner_margin(Margin::same(11))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new("Instalación y actualizaciones (appimage-setup)")
-                                .strong()
-                                .small()
-                                .color(ui_kit::TEXT_PRIMARY),
+                            RichText::new(t(
+                                lang,
+                                "Instalación y actualizaciones (appimage-setup)",
+                                "Installation & updates (appimage-setup)",
+                            ))
+                            .strong()
+                            .small()
+                            .color(ui_kit::TEXT_PRIMARY),
                         );
                         ui.add_space(6.0);
 
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("GitHub").small().color(ui_kit::TEXT_SECONDARY));
+                            ui.label(
+                                RichText::new("GitHub")
+                                    .small()
+                                    .color(ui_kit::TEXT_SECONDARY),
+                            );
                             if ui
                                 .add_enabled(
                                     !self.checking_update && !self.updating_app,
                                     egui::TextEdit::singleline(&mut self.cfg.github_repo)
                                         .desired_width(f32::INFINITY)
-                                        .hint_text("usuario/repositorio"),
+                                        .hint_text(t(lang, "usuario/repositorio", "owner/repo")),
                                 )
                                 .changed()
                             {
@@ -1234,27 +1518,59 @@ impl TraductorApp {
                         ui.add_space(7.0);
                         let busy = self.checking_update || self.updating_app;
                         ui.horizontal_wrapped(|ui| {
-                            if ui_kit::secondary_button(ui, !busy, "Instalar en el menú")
-                                .on_hover_text("Instala la .AppImage en ~/AppImages y crea el acceso en el menú del sistema")
-                                .clicked()
+                            if ui_kit::secondary_button(
+                                ui,
+                                !busy,
+                                t(lang, "Instalar en el menú", "Install to menu"),
+                            )
+                            .on_hover_text(t(
+                                lang,
+                                "Instala la .AppImage en ~/AppImages y crea el acceso en el menú del sistema",
+                                "Installs the .AppImage into ~/AppImages and adds a system menu shortcut",
+                            ))
+                            .clicked()
                             {
                                 trigger_install_local = true;
                             }
-                            if ui_kit::secondary_button(ui, !busy, "Buscar actualización")
-                                .on_hover_text("Consulta el último release en GitHub Releases")
-                                .clicked()
+                            if ui_kit::secondary_button(
+                                ui,
+                                !busy,
+                                t(lang, "Buscar actualización", "Check updates"),
+                            )
+                            .on_hover_text(t(
+                                lang,
+                                "Consulta el último release en GitHub Releases",
+                                "Checks the latest release on GitHub Releases",
+                            ))
+                            .clicked()
                             {
                                 trigger_check = true;
                             }
                             if let Some(rel) = &self.latest_release {
                                 if rel.is_newer {
-                                    let btn_lbl = format!("Actualizar a {}", rel.tag);
-                                    if ui_kit::primary_button(ui, !busy, &btn_lbl, Vec2::new(140.0, 26.0)).clicked() {
+                                    let btn_lbl = format!(
+                                        "{} {}",
+                                        t(lang, "Actualizar a", "Update to"),
+                                        rel.tag
+                                    );
+                                    if ui_kit::primary_button(
+                                        ui,
+                                        !busy,
+                                        &btn_lbl,
+                                        Vec2::new(140.0, 26.0),
+                                    )
+                                    .clicked()
+                                    {
                                         trigger_download_update = true;
                                     }
                                 }
                                 if !rel.html_url.is_empty()
-                                    && ui_kit::ghost_button(ui, true, "Ver release").clicked()
+                                    && ui_kit::ghost_button(
+                                        ui,
+                                        true,
+                                        t(lang, "Ver release", "View release"),
+                                    )
+                                    .clicked()
                                 {
                                     let _ = open::that(&rel.html_url);
                                 }
@@ -1265,13 +1581,29 @@ impl TraductorApp {
                             ui.add_space(5.0);
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Consultando GitHub Releases...").small().color(ui_kit::TEXT_SECONDARY));
+                                ui.label(
+                                    RichText::new(t(
+                                        lang,
+                                        "Consultando GitHub Releases...",
+                                        "Checking GitHub Releases...",
+                                    ))
+                                    .small()
+                                    .color(ui_kit::TEXT_SECONDARY),
+                                );
                             });
                         } else if self.updating_app {
                             ui.add_space(5.0);
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Instalando / actualizando AppImage...").small().color(ui_kit::TEXT_SECONDARY));
+                                ui.label(
+                                    RichText::new(t(
+                                        lang,
+                                        "Instalando / actualizando AppImage...",
+                                        "Installing / updating AppImage...",
+                                    ))
+                                    .small()
+                                    .color(ui_kit::TEXT_SECONDARY),
+                                );
                             });
                         } else if let Some((ok, msg)) = &self.updater_status {
                             ui.add_space(5.0);
@@ -1293,7 +1625,7 @@ impl TraductorApp {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_kit::ghost_button(ui, true, "Cerrar").clicked() {
+                        if ui_kit::ghost_button(ui, true, t(lang, "Cerrar", "Close")).clicked() {
                             close_clicked = true;
                         }
                     });
@@ -1317,7 +1649,11 @@ impl TraductorApp {
         if trigger_install_local {
             let target = current_appimage_path().or_else(|| {
                 rfd::FileDialog::new()
-                    .set_title("Seleccionar archivo .AppImage para instalar")
+                    .set_title(t(
+                        lang,
+                        "Seleccionar archivo .AppImage para instalar",
+                        "Select .AppImage file to install",
+                    ))
                     .add_filter("AppImage", &["AppImage", "appimage"])
                     .pick_file()
             });
@@ -1332,7 +1668,12 @@ impl TraductorApp {
             } else {
                 self.updater_status = Some((
                     false,
-                    "No se seleccionó ninguna .AppImage para instalar.".to_string(),
+                    t(
+                        lang,
+                        "No se seleccionó ninguna .AppImage para instalar.",
+                        "No .AppImage file selected to install.",
+                    )
+                    .to_string(),
                 ));
             }
         }
@@ -1371,6 +1712,8 @@ impl eframe::App for TraductorApp {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
 
+        let lang = self.lang();
+
         // Drag & drop PDF anywhere on the window
         let file_hovered = !self.running && ctx.input(|i| !i.raw.hovered_files.is_empty());
         if !self.running {
@@ -1394,6 +1737,7 @@ impl eframe::App for TraductorApp {
         }
 
         // ================= TOP HEADER =================
+        let mut requested_lang: Option<UiLanguage> = None;
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::NONE
@@ -1404,7 +1748,7 @@ impl eframe::App for TraductorApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Traductor PDF a HTML")
+                        RichText::new(app_title(lang))
                             .strong()
                             .size(14.5)
                             .color(ui_kit::TEXT_PRIMARY),
@@ -1430,13 +1774,21 @@ impl eframe::App for TraductorApp {
                                     p.python_bin.display(),
                                     p.scripts_dir.display()
                                 );
-                                ui.label(RichText::new("Motor listo").small().color(ui_kit::TEXT_SECONDARY))
-                                    .on_hover_text(&hover);
+                                ui.label(
+                                    RichText::new(t(lang, "Motor listo", "Engine ready"))
+                                        .small()
+                                        .color(ui_kit::TEXT_SECONDARY),
+                                )
+                                .on_hover_text(&hover);
                                 ui_kit::status_dot(ui, ui_kit::OK, true);
                             }
                             Err(e) => {
-                                ui.label(RichText::new("Sin motor").small().color(ui_kit::ERR))
-                                    .on_hover_text(e);
+                                ui.label(
+                                    RichText::new(t(lang, "Sin motor", "No engine"))
+                                        .small()
+                                        .color(ui_kit::ERR),
+                                )
+                                .on_hover_text(e);
                                 ui_kit::status_dot(ui, ui_kit::ERR, false);
                             }
                         }
@@ -1455,19 +1807,23 @@ impl eframe::App for TraductorApp {
                                 ui.spacing_mut().item_spacing.x = 2.0;
                                 let zoom_pct = (self.cfg.ui_zoom * 100.0).round() as i32;
                                 if ui_kit::ghost_button(ui, true, "+")
-                                    .on_hover_text("Aumentar zoom (Ctrl +)")
+                                    .on_hover_text(t(lang, "Aumentar zoom (Ctrl +)", "Zoom in (Ctrl +)"))
                                     .clicked()
                                 {
                                     self.apply_zoom_delta(ctx, 0.1);
                                 }
                                 if ui_kit::ghost_button(ui, true, &format!("{zoom_pct}%"))
-                                    .on_hover_text("Restablecer 100% (Ctrl 0)")
+                                    .on_hover_text(t(
+                                        lang,
+                                        "Restablecer 100% (Ctrl 0)",
+                                        "Reset 100% (Ctrl 0)",
+                                    ))
                                     .clicked()
                                 {
                                     self.reset_zoom(ctx);
                                 }
                                 if ui_kit::ghost_button(ui, true, "-")
-                                    .on_hover_text("Disminuir zoom (Ctrl -)")
+                                    .on_hover_text(t(lang, "Disminuir zoom (Ctrl -)", "Zoom out (Ctrl -)"))
                                     .clicked()
                                 {
                                     self.apply_zoom_delta(ctx, -0.1);
@@ -1475,8 +1831,58 @@ impl eframe::App for TraductorApp {
                             });
 
                         ui.add_space(4.0);
-                        if ui_kit::ghost_button(ui, true, "Acerca de")
-                            .on_hover_text("Autor, instalación con appimage-setup y actualizaciones desde GitHub")
+
+                        // Compact bilingual ES | EN switcher pill
+                        egui::Frame::NONE
+                            .fill(ui_kit::BG_SURFACE)
+                            .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(2, 1))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (code_lang, lbl, tip) in [
+                                    (UiLanguage::En, "EN", "Switch interface to English"),
+                                    (UiLanguage::Es, "ES", "Cambiar interfaz a Español"),
+                                ] {
+                                    let active = lang == code_lang;
+                                    let fill = if active {
+                                        ui_kit::ACCENT_SOFT
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let stroke = if active {
+                                        Stroke::new(1.0, ui_kit::ACCENT)
+                                    } else {
+                                        Stroke::NONE
+                                    };
+                                    let col = if active {
+                                        Color32::WHITE
+                                    } else {
+                                        ui_kit::TEXT_SECONDARY
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(lbl).small().color(col))
+                                                .fill(fill)
+                                                .stroke(stroke)
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(Vec2::new(26.0, 20.0)),
+                                        )
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        requested_lang = Some(code_lang);
+                                    }
+                                }
+                            });
+
+                        ui.add_space(4.0);
+                        if ui_kit::ghost_button(ui, true, t(lang, "Acerca de", "About"))
+                            .on_hover_text(t(
+                                lang,
+                                "Autor, instalación con appimage-setup y actualizaciones desde GitHub",
+                                "Author, appimage-setup installation & GitHub updates",
+                            ))
                             .clicked()
                         {
                             self.show_about_window = true;
@@ -1484,6 +1890,11 @@ impl eframe::App for TraductorApp {
                     });
                 });
             });
+
+        if let Some(next_lang) = requested_lang {
+            self.set_language(ctx, next_lang);
+        }
+        let lang = self.lang();
 
         // ================= BOTTOM ACTION BAR =================
         egui::TopBottomPanel::bottom("footer")
@@ -1510,11 +1921,21 @@ impl eframe::App for TraductorApp {
                                 .color(ui_kit::TEXT_SECONDARY),
                         );
                     } else if let Some(info) = &self.pdf_info {
+                        let mode_short = match self.cfg.processing_mode {
+                            ProcessingMode::TranslateEs => t(lang, "Traducir", "Translate"),
+                            ProcessingMode::DirectHtmlNoAi => t(lang, "Solo HTML", "HTML only"),
+                            ProcessingMode::FormatWithAiOriginal => {
+                                t(lang, "Maquetar IA", "AI format")
+                            }
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "{} págs · {} caps · {}",
+                                "{} {} · {} {} · {} · {}",
                                 info.num_pages,
+                                t(lang, "págs", "pages"),
                                 info.num_chapters,
+                                t(lang, "caps", "chaps"),
+                                mode_short,
                                 self.current_theme_name()
                             ))
                             .small()
@@ -1522,21 +1943,30 @@ impl eframe::App for TraductorApp {
                         );
                     } else {
                         ui.label(
-                            RichText::new("Selecciona o arrastra un PDF para comenzar")
-                                .small()
-                                .color(ui_kit::TEXT_MUTED),
+                            RichText::new(t(
+                                lang,
+                                "Selecciona o arrastra un PDF para comenzar",
+                                "Select or drag a PDF to begin",
+                            ))
+                            .small()
+                            .color(ui_kit::TEXT_MUTED),
                         );
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.running {
-                            let lbl = if self.cancelling { "Cancelando..." } else { "Cancelar" };
+                            let lbl = if self.cancelling {
+                                t(lang, "Cancelando...", "Cancelling...")
+                            } else {
+                                t(lang, "Cancelar", "Cancel")
+                            };
                             if ui_kit::danger_button(ui, !self.cancelling, lbl).clicked() {
                                 self.request_cancel();
                             }
                         } else {
-                            let ai_ready =
-                                self.cfg.provider != ProviderKind::Auto || !self.detecting_ai;
+                            let ai_ready = !self.cfg.processing_mode.uses_ai()
+                                || self.cfg.provider != ProviderKind::Auto
+                                || !self.detecting_ai;
                             let can_start = self.pdf_path.is_some()
                                 && self.paths.is_ok()
                                 && !self.inspecting
@@ -1544,17 +1974,22 @@ impl eframe::App for TraductorApp {
                             if ui_kit::primary_button(
                                 ui,
                                 can_start,
-                                "Traducir a HTML",
+                                mode_cta(lang, self.cfg.processing_mode),
                                 Vec2::new(158.0, 32.0),
                             )
                             .clicked()
                             {
-                                self.start_translation();
+                                self.start_processing();
                             }
                         }
 
                         if self.has_progress_session
-                            && ui_kit::secondary_button(ui, true, "Ver progreso").clicked()
+                            && ui_kit::secondary_button(
+                                ui,
+                                true,
+                                t(lang, "Ver progreso", "View progress"),
+                            )
+                            .clicked()
                         {
                             self.show_progress_window = true;
                         }
@@ -1564,9 +1999,12 @@ impl eframe::App for TraductorApp {
 
         // ================= CENTRAL WORKSPACE =================
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(ui_kit::BG_CANVAS).inner_margin(Margin::same(16)))
+            .frame(
+                egui::Frame::NONE
+                    .fill(ui_kit::BG_CANVAS)
+                    .inner_margin(Margin::same(16)),
+            )
             .show(ctx, |ui| {
-                // Conditional error / ready banners
                 if let Err(e) = &self.paths {
                     egui::Frame::NONE
                         .fill(ui_kit::ERR_BG)
@@ -1593,28 +2031,53 @@ impl eframe::App for TraductorApp {
                                 ui_kit::icon_check(ui, ui_kit::OK);
                                 ui.label(
                                     RichText::new(format!(
-                                        "HTML listo · {:.1} MB · {} capítulos",
-                                        res.size_mb, res.chapters_done
+                                        "{} · {:.1} MB · {} {}",
+                                        t(lang, "HTML listo", "HTML ready"),
+                                        res.size_mb,
+                                        res.chapters_done,
+                                        t(lang, "capítulos", "chapters")
                                     ))
                                     .strong()
                                     .small()
                                     .color(ui_kit::TEXT_PRIMARY),
                                 );
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if let Some(saved) = &self.saved_html_path {
-                                        if let Some(dir) = saved.parent() {
-                                            if ui_kit::secondary_button(ui, true, "Carpeta").clicked() {
-                                                let _ = open::that(dir);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if let Some(saved) = &self.saved_html_path {
+                                            if let Some(dir) = saved.parent() {
+                                                if ui_kit::secondary_button(
+                                                    ui,
+                                                    true,
+                                                    t(lang, "Carpeta", "Folder"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    let _ = open::that(dir);
+                                                }
+                                            }
+                                            if ui_kit::secondary_button(
+                                                ui,
+                                                true,
+                                                t(lang, "Abrir", "Open"),
+                                            )
+                                            .clicked()
+                                            {
+                                                let _ = open::that(saved);
                                             }
                                         }
-                                        if ui_kit::secondary_button(ui, true, "Abrir").clicked() {
-                                            let _ = open::that(saved);
+                                        if ui_kit::primary_button(
+                                            ui,
+                                            true,
+                                            t(lang, "Guardar HTML...", "Save HTML..."),
+                                            Vec2::new(124.0, 26.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.prompt_save_html();
                                         }
-                                    }
-                                    if ui_kit::primary_button(ui, true, "Guardar HTML...", Vec2::new(124.0, 26.0)).clicked() {
-                                        self.prompt_save_html();
-                                    }
-                                });
+                                    },
+                                );
                             });
                             if let Some((ok, msg)) = &self.save_feedback {
                                 ui.label(
@@ -1632,19 +2095,32 @@ impl eframe::App for TraductorApp {
                         // ================= LEFT COLUMN: DOCUMENTO, PORTADA, TEMA =================
                         ui_kit::card(&mut cols[0], |ui| {
                             ui.horizontal(|ui| {
-                                ui_kit::section_title(ui, "Documento");
+                                ui_kit::section_title(ui, t(lang, "Documento", "Document"));
                                 if self.pdf_path.is_some() {
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui_kit::ghost_button(ui, !self.running, "Cambiar").clicked() {
-                                            if let Some(path) = rfd::FileDialog::new()
-                                                .set_title("Seleccionar PDF")
-                                                .add_filter("PDF", &["pdf"])
-                                                .pick_file()
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui_kit::ghost_button(
+                                                ui,
+                                                !self.running,
+                                                t(lang, "Cambiar", "Change"),
+                                            )
+                                            .clicked()
                                             {
-                                                self.select_pdf(path);
+                                                if let Some(path) = rfd::FileDialog::new()
+                                                    .set_title(t(
+                                                        lang,
+                                                        "Seleccionar PDF",
+                                                        "Select PDF",
+                                                    ))
+                                                    .add_filter("PDF", &["pdf"])
+                                                    .pick_file()
+                                                {
+                                                    self.select_pdf(path);
+                                                }
                                             }
-                                        }
-                                    });
+                                        },
+                                    );
                                 }
                             });
                             ui.add_space(6.0);
@@ -1653,14 +2129,22 @@ impl eframe::App for TraductorApp {
                                 let fname = pdf
                                     .file_name()
                                     .and_then(|s| s.to_str())
-                                    .unwrap_or("documento.pdf");
+                                    .unwrap_or("document.pdf");
                                 ui.label(RichText::new(fname).strong().size(13.0))
                                     .on_hover_text(pdf.display().to_string());
 
                                 ui.horizontal(|ui| {
                                     if self.inspecting {
                                         ui.spinner();
-                                        ui.label(RichText::new("Analizando...").small().color(ui_kit::TEXT_SECONDARY));
+                                        ui.label(
+                                            RichText::new(t(
+                                                lang,
+                                                "Analizando...",
+                                                "Analyzing...",
+                                            ))
+                                            .small()
+                                            .color(ui_kit::TEXT_SECONDARY),
+                                        );
                                     } else if let Some(err) = &self.inspect_error {
                                         ui_kit::icon_cross(ui, ui_kit::ERR);
                                         ui.label(RichText::new(err).small().color(ui_kit::ERR));
@@ -1668,29 +2152,45 @@ impl eframe::App for TraductorApp {
                                         ui_kit::status_dot(ui, ui_kit::OK, false);
                                         ui.label(
                                             RichText::new(format!(
-                                                "{} págs · {} capítulos",
-                                                info.num_pages, info.num_chapters
+                                                "{} {} · {} {}",
+                                                info.num_pages,
+                                                t(lang, "págs", "pages"),
+                                                info.num_chapters,
+                                                t(lang, "capítulos", "chapters")
                                             ))
                                             .small()
                                             .color(ui_kit::TEXT_SECONDARY),
                                         )
-                                        .on_hover_text("El PDF original solo se lee y nunca se borra");
+                                        .on_hover_text(t(
+                                            lang,
+                                            "El PDF original solo se lee y nunca se borra",
+                                            "The original PDF is read-only and never deleted",
+                                        ));
                                     }
                                 });
 
                                 ui.add_space(6.0);
+                                let title_hint = if self.cfg.processing_mode == ProcessingMode::TranslateEs {
+                                    t(lang, "Título del HTML en español", "Output HTML title (Spanish)")
+                                } else {
+                                    t(lang, "Título del documento HTML", "Output HTML title")
+                                };
                                 ui.add_enabled(
                                     !self.running,
                                     egui::TextEdit::singleline(&mut self.book_title)
                                         .desired_width(f32::INFINITY)
-                                        .hint_text("Título del HTML en español"),
+                                        .hint_text(title_hint),
                                 );
 
                                 ui.add_space(4.0);
                                 egui::CollapsingHeader::new(
-                                    RichText::new("Metadatos editoriales")
-                                        .small()
-                                        .color(ui_kit::TEXT_SECONDARY),
+                                    RichText::new(t(
+                                        lang,
+                                        "Metadatos editoriales",
+                                        "Editorial metadata",
+                                    ))
+                                    .small()
+                                    .color(ui_kit::TEXT_SECONDARY),
                                 )
                                 .id_salt("meta_collapse")
                                 .default_open(false)
@@ -1699,16 +2199,28 @@ impl eframe::App for TraductorApp {
                                         .num_columns(2)
                                         .spacing([8.0, 6.0])
                                         .show(ui, |ui| {
-                                            ui.label(RichText::new("Subtítulo").small().color(ui_kit::TEXT_SECONDARY));
+                                            ui.label(
+                                                RichText::new(t(lang, "Subtítulo", "Subtitle"))
+                                                    .small()
+                                                    .color(ui_kit::TEXT_SECONDARY),
+                                            );
                                             ui.add_enabled(
                                                 !self.running,
                                                 egui::TextEdit::singleline(&mut self.book_subtitle)
                                                     .desired_width(f32::INFINITY)
-                                                    .hint_text("Autores · Editorial · Edición"),
+                                                    .hint_text(t(
+                                                        lang,
+                                                        "Autores · Editorial · Edición",
+                                                        "Authors · Publisher · Edition",
+                                                    )),
                                             );
                                             ui.end_row();
 
-                                            ui.label(RichText::new("Etiqueta").small().color(ui_kit::TEXT_SECONDARY));
+                                            ui.label(
+                                                RichText::new(t(lang, "Etiqueta", "Label"))
+                                                    .small()
+                                                    .color(ui_kit::TEXT_SECONDARY),
+                                            );
                                             ui.add_enabled(
                                                 !self.running,
                                                 egui::TextEdit::singleline(&mut self.book_kicker)
@@ -1717,9 +2229,26 @@ impl eframe::App for TraductorApp {
                                             ui.end_row();
                                         });
                                 });
-                            } else if ui_kit::pdf_dropzone(ui, !self.running, file_hovered).clicked() {
+                            } else if ui_kit::pdf_dropzone(
+                                ui,
+                                !self.running,
+                                file_hovered,
+                                t(lang, "Suelta el PDF aquí", "Drop PDF here"),
+                                t(
+                                    lang,
+                                    "Seleccionar o arrastrar PDF",
+                                    "Select or drag a PDF",
+                                ),
+                                t(
+                                    lang,
+                                    "El archivo original nunca se modifica ni se borra",
+                                    "Original file is never modified or deleted",
+                                ),
+                            )
+                            .clicked()
+                            {
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("Seleccionar PDF")
+                                    .set_title(t(lang, "Seleccionar PDF", "Select PDF"))
                                     .add_filter("PDF", &["pdf"])
                                     .pick_file()
                                 {
@@ -1733,22 +2262,49 @@ impl eframe::App for TraductorApp {
                         // Cover Card
                         ui_kit::card(&mut cols[0], |ui| {
                             ui.horizontal(|ui| {
-                                ui_kit::section_title(ui, "Portada");
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let changed = ui_kit::segmented_control(
-                                        ui,
-                                        !self.running,
-                                        &mut self.cfg.cover_mode,
-                                        &[
-                                            (CoverMode::PdfImage, "Imagen", "Portada con imagen del PDF o archivo propio"),
-                                            (CoverMode::EditorialOnly, "Editorial", "Solo título y estadísticas, sin imagen"),
-                                            (CoverMode::None, "Ninguna", "Abrir directo en índice y capítulos"),
-                                        ],
-                                    );
-                                    if changed {
-                                        self.mark_cfg_dirty();
-                                    }
-                                });
+                                ui_kit::section_title(ui, t(lang, "Portada", "Cover"));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let changed = ui_kit::segmented_control(
+                                            ui,
+                                            !self.running,
+                                            &mut self.cfg.cover_mode,
+                                            &[
+                                                (
+                                                    CoverMode::PdfImage,
+                                                    t(lang, "Imagen", "Image"),
+                                                    t(
+                                                        lang,
+                                                        "Portada con imagen del PDF o archivo propio",
+                                                        "Cover using PDF page or custom image",
+                                                    ),
+                                                ),
+                                                (
+                                                    CoverMode::EditorialOnly,
+                                                    t(lang, "Editorial", "Editorial"),
+                                                    t(
+                                                        lang,
+                                                        "Solo título y estadísticas, sin imagen",
+                                                        "Title and stats only, no image",
+                                                    ),
+                                                ),
+                                                (
+                                                    CoverMode::None,
+                                                    t(lang, "Ninguna", "None"),
+                                                    t(
+                                                        lang,
+                                                        "Abrir directo en índice y capítulos",
+                                                        "Open directly on index and chapters",
+                                                    ),
+                                                ),
+                                            ],
+                                        );
+                                        if changed {
+                                            self.mark_cfg_dirty();
+                                        }
+                                    },
+                                );
                             });
 
                             if self.cfg.cover_mode != CoverMode::None {
@@ -1757,46 +2313,76 @@ impl eframe::App for TraductorApp {
                                     ui.vertical(|ui| {
                                         if self.cfg.cover_mode == CoverMode::PdfImage {
                                             ui.horizontal(|ui| {
-                                                ui.label(RichText::new("Página").small().color(ui_kit::TEXT_SECONDARY));
+                                                ui.label(
+                                                    RichText::new(t(lang, "Página", "Page"))
+                                                        .small()
+                                                        .color(ui_kit::TEXT_SECONDARY),
+                                                );
                                                 let max_p = self
                                                     .pdf_info
                                                     .as_ref()
                                                     .map(|i| i.num_pages.max(1))
                                                     .unwrap_or(999);
                                                 let dv = ui.add_enabled(
-                                                    !self.running && self.custom_cover_path.is_none(),
+                                                    !self.running
+                                                        && self.custom_cover_path.is_none(),
                                                     egui::DragValue::new(&mut self.cover_page)
                                                         .range(1..=max_p),
                                                 );
-                                                // Debounce inspect until drag stops or Enter/focus loss
                                                 if (dv.drag_stopped() || dv.lost_focus())
-                                                    && self.cover_page != self.last_inspected_cover_page
+                                                    && self.cover_page
+                                                        != self.last_inspected_cover_page
                                                     && self.pdf_path.is_some()
                                                 {
                                                     self.trigger_inspect(false);
                                                 }
 
-                                                if let Some(custom) = &self.custom_cover_path.clone() {
+                                                if let Some(custom) =
+                                                    &self.custom_cover_path.clone()
+                                                {
                                                     let cname = custom
                                                         .file_name()
                                                         .and_then(|s| s.to_str())
-                                                        .unwrap_or("imagen");
-                                                    ui.label(RichText::new(cname).small().color(ui_kit::ACCENT));
+                                                        .unwrap_or("image");
+                                                    ui.label(
+                                                        RichText::new(cname)
+                                                            .small()
+                                                            .color(ui_kit::ACCENT),
+                                                    );
                                                     if ui_kit::ghost_button(ui, !self.running, "x")
-                                                        .on_hover_text("Volver a página del PDF")
+                                                        .on_hover_text(t(
+                                                            lang,
+                                                            "Volver a página del PDF",
+                                                            "Revert to PDF page",
+                                                        ))
                                                         .clicked()
                                                     {
                                                         self.custom_cover_path = None;
                                                         self.cover_error = None;
                                                         self.trigger_inspect(false);
                                                     }
-                                                } else if ui_kit::secondary_button(ui, !self.running, "Imagen propia...").clicked() {
+                                                } else if ui_kit::secondary_button(
+                                                    ui,
+                                                    !self.running,
+                                                    t(lang, "Imagen propia...", "Custom image..."),
+                                                )
+                                                .clicked()
+                                                {
                                                     if let Some(img) = rfd::FileDialog::new()
-                                                        .set_title("Elegir imagen de portada")
-                                                        .add_filter("Imágenes", &["png", "jpg", "jpeg", "webp"])
+                                                        .set_title(t(
+                                                            lang,
+                                                            "Elegir imagen de portada",
+                                                            "Choose cover image",
+                                                        ))
+                                                        .add_filter(
+                                                            t(lang, "Imágenes", "Images"),
+                                                            &["png", "jpg", "jpeg", "webp"],
+                                                        )
                                                         .pick_file()
                                                     {
-                                                        match self.load_preview_texture(ctx, &img, true) {
+                                                        match self
+                                                            .load_preview_texture(ctx, &img, true)
+                                                        {
                                                             Ok(()) => {
                                                                 self.custom_cover_path = Some(img);
                                                                 self.cover_error = None;
@@ -1809,7 +2395,9 @@ impl eframe::App for TraductorApp {
                                                 }
                                             });
                                             if let Some(err) = &self.cover_error {
-                                                ui.label(RichText::new(err).small().color(ui_kit::ERR));
+                                                ui.label(
+                                                    RichText::new(err).small().color(ui_kit::ERR),
+                                                );
                                             }
                                             ui.add_space(4.0);
                                         }
@@ -1817,7 +2405,10 @@ impl eframe::App for TraductorApp {
                                         if ui
                                             .add_enabled(
                                                 !self.running,
-                                                egui::Checkbox::new(&mut self.cfg.show_ecg_line, "Trazado ECG"),
+                                                egui::Checkbox::new(
+                                                    &mut self.cfg.show_ecg_line,
+                                                    t(lang, "Trazado ECG", "ECG accent line"),
+                                                ),
                                             )
                                             .changed()
                                         {
@@ -1827,16 +2418,29 @@ impl eframe::App for TraductorApp {
 
                                     if self.cfg.cover_mode == CoverMode::PdfImage {
                                         if let Some(tex) = &self.cover_texture {
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                let sz = tex.size_vec2();
-                                                let scale = (68.0 / sz.x.max(1.0)).min(92.0 / sz.y.max(1.0));
-                                                egui::Frame::NONE
-                                                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
-                                                    .corner_radius(CornerRadius::same(5))
-                                                    .show(ui, |ui| {
-                                                        ui.add(egui::Image::new((tex.id(), sz * scale)).corner_radius(4.0));
-                                                    });
-                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let sz = tex.size_vec2();
+                                                    let scale = (68.0 / sz.x.max(1.0))
+                                                        .min(92.0 / sz.y.max(1.0));
+                                                    egui::Frame::NONE
+                                                        .stroke(Stroke::new(
+                                                            1.0,
+                                                            ui_kit::BORDER_SUBTLE,
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(5))
+                                                        .show(ui, |ui| {
+                                                            ui.add(
+                                                                egui::Image::new((
+                                                                    tex.id(),
+                                                                    sz * scale,
+                                                                ))
+                                                                .corner_radius(4.0),
+                                                            );
+                                                        });
+                                                },
+                                            );
                                         }
                                     }
                                 });
@@ -1845,450 +2449,757 @@ impl eframe::App for TraductorApp {
 
                         cols[0].add_space(10.0);
 
-                        // Theme Card (4x2 visual mini-previews)
+                        // Theme Card (4x3 visual mini-previews)
                         ui_kit::card(&mut cols[0], |ui| {
                             self.render_theme_grid(ui);
                         });
 
-                        // ================= RIGHT COLUMN: MOTOR DE IA, GUÍAS Y OPCIONES =================
+                        // ================= RIGHT COLUMN: MODO / MOTOR DE IA / OPCIONES =================
                         ui_kit::card(&mut cols[1], |ui| {
+                            // Top row: Mode segmented selector
                             ui.horizontal(|ui| {
-                                ui_kit::section_title(ui, "Motor de IA");
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if self.testing_connection {
-                                        ui.spinner();
-                                    } else if ui_kit::ghost_button(ui, !self.running, "Probar")
-                                        .on_hover_text("Probar conexión con el motor activo")
-                                        .clicked()
-                                    {
-                                        self.cfg.save();
-                                        self.testing_connection = true;
-                                        self.connection_status = None;
-                                        let cfg = self.cfg.clone();
-                                        let detected = self.resolved_detected_backend();
-                                        let tx = self.ui_tx.clone();
-                                        self.rt.spawn(async move {
-                                            let res = match LlmClient::new(cfg, detected) {
-                                                Ok(c) => c.test_connection().await,
-                                                Err(e) => Err(e),
-                                            };
-                                            let _ = tx.send(AsyncUiMsg::ConnectionTested(res));
-                                        });
-                                    }
-                                    if ui_kit::ghost_button(
-                                        ui,
-                                        !self.running && !self.detecting_ai,
-                                        "Reescanear",
-                                    )
-                                    .on_hover_text("Buscar herramientas de IA instaladas")
-                                    .clicked()
-                                    {
-                                        self.trigger_ai_detection();
-                                    }
-                                });
+                                ui_kit::section_title(ui, t(lang, "Modo", "Mode"));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let changed = ui_kit::segmented_control(
+                                            ui,
+                                            !self.running,
+                                            &mut self.cfg.processing_mode,
+                                            &[
+                                                (
+                                                    ProcessingMode::TranslateEs,
+                                                    t(lang, "Traducir", "Translate"),
+                                                    t(
+                                                        lang,
+                                                        "Traduce el PDF al español académico con IA",
+                                                        "Translates PDF into academic Spanish with AI",
+                                                    ),
+                                                ),
+                                                (
+                                                    ProcessingMode::DirectHtmlNoAi,
+                                                    t(lang, "Solo HTML", "HTML only"),
+                                                    t(
+                                                        lang,
+                                                        "Convierte el PDF a HTML en su idioma original sin IA (100 % offline e instantáneo)",
+                                                        "Converts PDF directly to HTML in its original language without AI (100% offline & instant)",
+                                                    ),
+                                                ),
+                                                (
+                                                    ProcessingMode::FormatWithAiOriginal,
+                                                    t(lang, "Maquetar IA", "AI format"),
+                                                    t(
+                                                        lang,
+                                                        "Conserva el idioma original pero usa IA para tablas, puntos clave y guías",
+                                                        "Keeps original language verbatim while using AI for tables, takeaways & guidelines",
+                                                    ),
+                                                ),
+                                            ],
+                                        );
+                                        if changed {
+                                            self.sync_default_kicker();
+                                            self.mark_cfg_dirty();
+                                        }
+                                    },
+                                );
                             });
-                            ui.add_space(6.0);
 
-                            // Compact 1-line status strip
-                            if self.detecting_ai {
+                            ui.add_space(8.0);
+
+                            if !self.cfg.processing_mode.uses_ai() {
+                                // Calm offline direct-conversion strip (no AI needed)
+                                egui::Frame::NONE
+                                    .fill(ui_kit::OK_BG)
+                                    .stroke(Stroke::new(1.0, ui_kit::OK_BORDER))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui_kit::status_dot(ui, ui_kit::OK, true);
+                                            ui.label(
+                                                RichText::new(t(
+                                                    lang,
+                                                    "Sin IA · 100 % offline e instantáneo",
+                                                    "No AI required · 100% offline & instant",
+                                                ))
+                                                .strong()
+                                                .small()
+                                                .color(Color32::WHITE),
+                                            );
+                                        });
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new(t(
+                                                lang,
+                                                "Conserva el idioma original del PDF con figuras recortadas, tablas, portada, buscador y los 12 temas.",
+                                                "Preserves the PDF's original language with cropped figures, tables, cover, offline search, and all 12 themes.",
+                                            ))
+                                            .small()
+                                            .color(ui_kit::TEXT_SECONDARY),
+                                        );
+                                    });
+                            } else {
+                                ui.separator();
+                                ui.add_space(6.0);
+
                                 ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(RichText::new("Detectando IA...").small().color(ui_kit::TEXT_SECONDARY));
+                                    ui_kit::section_title(ui, t(lang, "Motor de IA", "AI Engine"));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if self.testing_connection {
+                                                ui.spinner();
+                                            } else if ui_kit::ghost_button(
+                                                ui,
+                                                !self.running,
+                                                t(lang, "Probar", "Test"),
+                                            )
+                                            .on_hover_text(t(
+                                                lang,
+                                                "Probar conexión con el motor activo",
+                                                "Test connection with active AI engine",
+                                            ))
+                                            .clicked()
+                                            {
+                                                self.cfg.save();
+                                                self.testing_connection = true;
+                                                self.connection_status = None;
+                                                let cfg = self.cfg.clone();
+                                                let detected = self.resolved_detected_backend();
+                                                let tx = self.ui_tx.clone();
+                                                self.rt.spawn(async move {
+                                                    let res = match LlmClient::new(cfg, detected) {
+                                                        Ok(c) => c.test_connection().await,
+                                                        Err(e) => Err(e),
+                                                    };
+                                                    let _ =
+                                                        tx.send(AsyncUiMsg::ConnectionTested(res));
+                                                });
+                                            }
+                                            if ui_kit::ghost_button(
+                                                ui,
+                                                !self.running && !self.detecting_ai,
+                                                t(lang, "Reescanear", "Rescan"),
+                                            )
+                                            .on_hover_text(t(
+                                                lang,
+                                                "Buscar herramientas de IA instaladas",
+                                                "Scan for installed AI tools",
+                                            ))
+                                            .clicked()
+                                            {
+                                                self.trigger_ai_detection();
+                                            }
+                                        },
+                                    );
                                 });
-                                ui.add_space(4.0);
-                            } else if self.cfg.provider == ProviderKind::Auto {
-                                if let Some(active) = self.resolved_detected_backend() {
-                                    egui::Frame::NONE
-                                        .fill(ui_kit::OK_BG)
-                                        .stroke(Stroke::new(1.0, ui_kit::OK_BORDER))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(Margin::symmetric(10, 7))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui_kit::status_dot(ui, ui_kit::OK, true);
-                                                ui.label(
-                                                    RichText::new(&active.label)
-                                                        .strong()
-                                                        .small()
-                                                        .color(Color32::WHITE),
-                                                );
-                                                ui.label(
-                                                    RichText::new("· listo")
+                                ui.add_space(6.0);
+
+                                // Compact 1-line status strip
+                                if self.detecting_ai {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(t(
+                                                lang,
+                                                "Detectando IA...",
+                                                "Detecting AI...",
+                                            ))
+                                            .small()
+                                            .color(ui_kit::TEXT_SECONDARY),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                } else if self.cfg.provider == ProviderKind::Auto {
+                                    if let Some(active) = self.resolved_detected_backend() {
+                                        egui::Frame::NONE
+                                            .fill(ui_kit::OK_BG)
+                                            .stroke(Stroke::new(1.0, ui_kit::OK_BORDER))
+                                            .corner_radius(CornerRadius::same(7))
+                                            .inner_margin(Margin::symmetric(10, 7))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui_kit::status_dot(ui, ui_kit::OK, true);
+                                                    ui.label(
+                                                        RichText::new(&active.label)
+                                                            .strong()
+                                                            .small()
+                                                            .color(Color32::WHITE),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(t(
+                                                            lang, "· listo", "· ready",
+                                                        ))
                                                         .small()
                                                         .color(ui_kit::OK),
-                                                );
-                                            });
-                                        })
-                                        .response
-                                        .on_hover_text(&active.detail);
+                                                    );
+                                                });
+                                            })
+                                            .response
+                                            .on_hover_text(&active.detail);
 
-                                    if self.detection.backends.len() > 1 {
-                                        ui.add_space(4.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            for (idx, b) in self.detection.backends.iter().enumerate() {
-                                                let sel = idx == self.selected_auto_idx;
-                                                if ui
-                                                    .add_enabled(
-                                                        !self.running,
-                                                        egui::Button::new(RichText::new(&b.label).small())
-                                                            .selected(sel),
-                                                    )
-                                                    .clicked()
+                                        if self.detection.backends.len() > 1 {
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (idx, b) in
+                                                    self.detection.backends.iter().enumerate()
                                                 {
-                                                    self.selected_auto_idx = idx;
-                                                    self.connection_status = None;
+                                                    let sel = idx == self.selected_auto_idx;
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.running,
+                                                            egui::Button::new(
+                                                                RichText::new(&b.label).small(),
+                                                            )
+                                                            .selected(sel),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.selected_auto_idx = idx;
+                                                        self.connection_status = None;
+                                                    }
                                                 }
+                                            });
+                                        }
+                                    } else {
+                                        egui::Frame::NONE
+                                            .fill(ui_kit::WARN_BG)
+                                            .stroke(Stroke::new(1.0, ui_kit::WARN_BORDER))
+                                            .corner_radius(CornerRadius::same(7))
+                                            .inner_margin(Margin::symmetric(10, 7))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui_kit::status_dot(ui, ui_kit::WARN, false);
+                                                    ui.label(
+                                                        RichText::new(t(
+                                                            lang,
+                                                            "Sin IA local detectada — elige un proveedor o usa «Solo HTML»",
+                                                            "No local AI detected — choose a provider or use \"HTML only\"",
+                                                        ))
+                                                        .small()
+                                                        .color(ui_kit::WARN),
+                                                    );
+                                                });
+                                            })
+                                            .response
+                                            .on_hover_text(t(
+                                                lang,
+                                                "Instala Antigravity, Gemini CLI, Claude, Codex, Ollama o LM Studio, usa una API Key, o cambia al modo «Solo HTML»",
+                                                "Install Antigravity, Gemini CLI, Claude, Codex, Ollama, or LM Studio, enter an API Key, or switch to \"HTML only\"",
+                                            ));
+                                    }
+                                    ui.add_space(6.0);
+                                }
+
+                                // Provider selector
+                                let prev_prov = self.cfg.provider;
+                                ui.add_enabled_ui(!self.running, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(t(lang, "Proveedor", "Provider"))
+                                                .small()
+                                                .color(ui_kit::TEXT_SECONDARY),
+                                        );
+                                        egui::ComboBox::from_id_salt("provider_combo")
+                                            .width((ui.available_width() - 8.0).max(160.0))
+                                            .selected_text(provider_short(lang, self.cfg.provider))
+                                            .show_ui(ui, |ui| {
+                                                for pk in [
+                                                    ProviderKind::Auto,
+                                                    ProviderKind::AntigravityCli,
+                                                    ProviderKind::GeminiCli,
+                                                    ProviderKind::ClaudeCli,
+                                                    ProviderKind::CodexCli,
+                                                    ProviderKind::Ollama,
+                                                    ProviderKind::LmStudio,
+                                                    ProviderKind::Gemini,
+                                                    ProviderKind::OpenAiCompatible,
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut self.cfg.provider,
+                                                        pk,
+                                                        provider_short(lang, pk),
+                                                    )
+                                                    .on_hover_text(provider_long(lang, pk));
+                                                }
+                                            });
+                                    });
+                                });
+                                if self.cfg.provider != prev_prov {
+                                    self.connection_status = None;
+                                    self.mark_cfg_dirty();
+                                }
+
+                                // Provider-specific fields
+                                match self.cfg.provider {
+                                    ProviderKind::Auto => {
+                                        if let Some(b) = self.resolved_detected_backend() {
+                                            if b.kind.is_cli() {
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(t(lang, "Modelo", "Model"))
+                                                            .small()
+                                                            .color(ui_kit::TEXT_SECONDARY),
+                                                    );
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.running,
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.cfg.cli_model,
+                                                            )
+                                                            .desired_width(f32::INFINITY)
+                                                            .hint_text(t(
+                                                                lang,
+                                                                "Por defecto",
+                                                                "Default",
+                                                            )),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.mark_cfg_dirty();
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                    ProviderKind::AntigravityCli
+                                    | ProviderKind::GeminiCli
+                                    | ProviderKind::ClaudeCli
+                                    | ProviderKind::CodexCli => {
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if let Some(b) =
+                                                self.detection.find_kind(self.cfg.provider)
+                                            {
+                                                ui_kit::status_dot(ui, ui_kit::OK, false);
+                                                ui.label(
+                                                    RichText::new(t(
+                                                        lang,
+                                                        "Detectado",
+                                                        "Detected",
+                                                    ))
+                                                    .small()
+                                                    .color(ui_kit::OK),
+                                                )
+                                                .on_hover_text(&b.detail);
+                                            } else {
+                                                ui_kit::status_dot(ui, ui_kit::WARN, false);
+                                                ui.label(
+                                                    RichText::new(t(
+                                                        lang,
+                                                        "No encontrado",
+                                                        "Not found",
+                                                    ))
+                                                    .small()
+                                                    .color(ui_kit::WARN),
+                                                );
+                                            }
+                                            ui.add_space(8.0);
+                                            if ui
+                                                .add_enabled(
+                                                    !self.running,
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.cfg.cli_model,
+                                                    )
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text(t(
+                                                        lang,
+                                                        "Modelo (por defecto)",
+                                                        "Model (default)",
+                                                    )),
+                                                )
+                                                .changed()
+                                            {
+                                                self.mark_cfg_dirty();
                                             }
                                         });
                                     }
-                                } else {
-                                    egui::Frame::NONE
-                                        .fill(ui_kit::WARN_BG)
-                                        .stroke(Stroke::new(1.0, ui_kit::WARN_BORDER))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(Margin::symmetric(10, 7))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui_kit::status_dot(ui, ui_kit::WARN, false);
+                                    ProviderKind::LmStudio => {
+                                        ui.add_space(6.0);
+                                        egui::Grid::new("lm_grid")
+                                            .num_columns(2)
+                                            .spacing([8.0, 6.0])
+                                            .show(ui, |ui| {
                                                 ui.label(
-                                                    RichText::new("Sin IA local detectada — elige un proveedor abajo")
+                                                    RichText::new("URL")
                                                         .small()
-                                                        .color(ui_kit::WARN),
+                                                        .color(ui_kit::TEXT_SECONDARY),
                                                 );
-                                            });
-                                        })
-                                        .response
-                                        .on_hover_text("Instala Antigravity, Gemini CLI, Claude, Codex, Ollama o LM Studio, o usa una API Key");
-                                }
-                                ui.add_space(6.0);
-                            }
-
-                            // Provider selector
-                            let prev_prov = self.cfg.provider;
-                            ui.add_enabled_ui(!self.running, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Proveedor").small().color(ui_kit::TEXT_SECONDARY));
-                                    egui::ComboBox::from_id_salt("provider_combo")
-                                        .width((ui.available_width() - 8.0).max(160.0))
-                                        .selected_text(self.cfg.provider.short_label())
-                                        .show_ui(ui, |ui| {
-                                            for pk in [
-                                                ProviderKind::Auto,
-                                                ProviderKind::AntigravityCli,
-                                                ProviderKind::GeminiCli,
-                                                ProviderKind::ClaudeCli,
-                                                ProviderKind::CodexCli,
-                                                ProviderKind::Ollama,
-                                                ProviderKind::LmStudio,
-                                                ProviderKind::Gemini,
-                                                ProviderKind::OpenAiCompatible,
-                                            ] {
-                                                ui.selectable_value(&mut self.cfg.provider, pk, pk.short_label())
-                                                    .on_hover_text(pk.label());
-                                            }
-                                        });
-                                });
-                            });
-                            if self.cfg.provider != prev_prov {
-                                self.connection_status = None;
-                                self.mark_cfg_dirty();
-                            }
-
-                            // Provider-specific fields (strictly minimal)
-                            match self.cfg.provider {
-                                ProviderKind::Auto => {
-                                    if let Some(b) = self.resolved_detected_backend() {
-                                        if b.kind.is_cli() {
-                                            ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new("Modelo").small().color(ui_kit::TEXT_SECONDARY));
                                                 if ui
                                                     .add_enabled(
                                                         !self.running,
-                                                        egui::TextEdit::singleline(&mut self.cfg.cli_model)
-                                                            .desired_width(f32::INFINITY)
-                                                            .hint_text("Por defecto"),
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.cfg.lmstudio_base_url,
+                                                        )
+                                                        .desired_width(f32::INFINITY),
                                                     )
                                                     .changed()
                                                 {
                                                     self.mark_cfg_dirty();
                                                 }
+                                                ui.end_row();
+
+                                                ui.label(
+                                                    RichText::new(t(lang, "Modelo", "Model"))
+                                                        .small()
+                                                        .color(ui_kit::TEXT_SECONDARY),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.running,
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.cfg.lmstudio_model,
+                                                            )
+                                                            .desired_width(160.0)
+                                                            .hint_text(t(
+                                                                lang,
+                                                                "Automático",
+                                                                "Automatic",
+                                                            )),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.mark_cfg_dirty();
+                                                    }
+                                                    if ui_kit::secondary_button(
+                                                        ui,
+                                                        !self.running,
+                                                        t(lang, "Detectar", "Detect"),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        let url =
+                                                            self.cfg.lmstudio_base_url.clone();
+                                                        let tx = self.ui_tx.clone();
+                                                        self.rt.spawn(async move {
+                                                            let _ = tx.send(
+                                                                AsyncUiMsg::LmStudioModels(
+                                                                    LlmClient::list_lmstudio_models(
+                                                                        &url,
+                                                                    )
+                                                                    .await,
+                                                                ),
+                                                            );
+                                                        });
+                                                    }
+                                                });
+                                                ui.end_row();
                                             });
+                                        if !self.lmstudio_models.is_empty() {
+                                            let mut picked = None;
+                                            ui.horizontal_wrapped(|ui| {
+                                                for m in &self.lmstudio_models {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.running,
+                                                            egui::Button::new(
+                                                                RichText::new(m).small(),
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        picked = Some(m.clone());
+                                                    }
+                                                }
+                                            });
+                                            if let Some(m) = picked {
+                                                self.cfg.lmstudio_model = m;
+                                                self.mark_cfg_dirty();
+                                            }
+                                        }
+                                    }
+                                    ProviderKind::Ollama => {
+                                        ui.add_space(6.0);
+                                        egui::Grid::new("ol_grid")
+                                            .num_columns(2)
+                                            .spacing([8.0, 6.0])
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("URL")
+                                                        .small()
+                                                        .color(ui_kit::TEXT_SECONDARY),
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.running,
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.cfg.ollama_base_url,
+                                                        )
+                                                        .desired_width(f32::INFINITY),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.mark_cfg_dirty();
+                                                }
+                                                ui.end_row();
+
+                                                ui.label(
+                                                    RichText::new(t(lang, "Modelo", "Model"))
+                                                        .small()
+                                                        .color(ui_kit::TEXT_SECONDARY),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.running,
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.cfg.ollama_model,
+                                                            )
+                                                            .desired_width(160.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.mark_cfg_dirty();
+                                                    }
+                                                    if ui_kit::secondary_button(
+                                                        ui,
+                                                        !self.running,
+                                                        t(lang, "Detectar", "Detect"),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        let url = self.cfg.ollama_base_url.clone();
+                                                        let tx = self.ui_tx.clone();
+                                                        self.rt.spawn(async move {
+                                                            let _ =
+                                                                tx.send(AsyncUiMsg::OllamaModels(
+                                                                    LlmClient::list_ollama_models(
+                                                                        &url,
+                                                                    )
+                                                                    .await,
+                                                                ));
+                                                        });
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            });
+                                        if !self.ollama_models.is_empty() {
+                                            let mut picked = None;
+                                            ui.horizontal_wrapped(|ui| {
+                                                for m in &self.ollama_models {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.running,
+                                                            egui::Button::new(
+                                                                RichText::new(m).small(),
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        picked = Some(m.clone());
+                                                    }
+                                                }
+                                            });
+                                            if let Some(m) = picked {
+                                                self.cfg.ollama_model = m;
+                                                self.mark_cfg_dirty();
+                                            }
+                                        }
+                                    }
+                                    ProviderKind::Gemini => {
+                                        ui.add_space(6.0);
+                                        egui::Grid::new("gem_grid")
+                                            .num_columns(2)
+                                            .spacing([8.0, 6.0])
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("API Key")
+                                                        .small()
+                                                        .color(ui_kit::TEXT_SECONDARY),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.running,
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.cfg.gemini_api_key,
+                                                            )
+                                                            .password(!self.show_api_key)
+                                                            .desired_width(185.0)
+                                                            .hint_text(t(
+                                                                lang,
+                                                                "AIza... o $GEMINI_API_KEY",
+                                                                "AIza... or $GEMINI_API_KEY",
+                                                            )),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.mark_cfg_dirty();
+                                                    }
+                                                    ui.checkbox(
+                                                        &mut self.show_api_key,
+                                                        t(lang, "Ver", "Show"),
+                                                    );
+                                                });
+                                                ui.end_row();
+
+                                                ui.label(
+                                                    RichText::new(t(lang, "Modelo", "Model"))
+                                                        .small()
+                                                        .color(ui_kit::TEXT_SECONDARY),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.running,
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.cfg.gemini_model,
+                                                            )
+                                                            .desired_width(150.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.mark_cfg_dirty();
+                                                    }
+                                                    if ui_kit::ghost_button(
+                                                        ui,
+                                                        !self.running,
+                                                        "2.5-flash",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.cfg.gemini_model =
+                                                            "gemini-2.5-flash".to_string();
+                                                        self.mark_cfg_dirty();
+                                                    }
+                                                    if ui_kit::ghost_button(
+                                                        ui,
+                                                        !self.running,
+                                                        "2.5-pro",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.cfg.gemini_model =
+                                                            "gemini-2.5-pro".to_string();
+                                                        self.mark_cfg_dirty();
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            });
+                                        if ui
+                                            .add_enabled(
+                                                !self.running,
+                                                egui::Checkbox::new(
+                                                    &mut self.cfg.remember_api_keys,
+                                                    t(
+                                                        lang,
+                                                        "Guardar clave localmente",
+                                                        "Save key locally",
+                                                    ),
+                                                ),
+                                            )
+                                            .changed()
+                                        {
+                                            self.mark_cfg_dirty();
+                                        }
+                                    }
+                                    ProviderKind::OpenAiCompatible => {
+                                        ui.add_space(6.0);
+                                        egui::Grid::new("oai_grid")
+                                            .num_columns(2)
+                                            .spacing([8.0, 6.0])
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("URL")
+                                                        .small()
+                                                        .color(ui_kit::TEXT_SECONDARY),
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.running,
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.cfg.openai_base_url,
+                                                        )
+                                                        .desired_width(f32::INFINITY),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.mark_cfg_dirty();
+                                                }
+                                                ui.end_row();
+
+                                                ui.label(
+                                                    RichText::new("API Key")
+                                                        .small()
+                                                        .color(ui_kit::TEXT_SECONDARY),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.running,
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.cfg.openai_api_key,
+                                                            )
+                                                            .password(!self.show_api_key)
+                                                            .desired_width(185.0)
+                                                            .hint_text("sk-..."),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.mark_cfg_dirty();
+                                                    }
+                                                    ui.checkbox(
+                                                        &mut self.show_api_key,
+                                                        t(lang, "Ver", "Show"),
+                                                    );
+                                                });
+                                                ui.end_row();
+
+                                                ui.label(
+                                                    RichText::new(t(lang, "Modelo", "Model"))
+                                                        .small()
+                                                        .color(ui_kit::TEXT_SECONDARY),
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.running,
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.cfg.openai_model,
+                                                        )
+                                                        .desired_width(f32::INFINITY),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.mark_cfg_dirty();
+                                                }
+                                                ui.end_row();
+                                            });
+                                        if ui
+                                            .add_enabled(
+                                                !self.running,
+                                                egui::Checkbox::new(
+                                                    &mut self.cfg.remember_api_keys,
+                                                    t(
+                                                        lang,
+                                                        "Guardar clave localmente",
+                                                        "Save key locally",
+                                                    ),
+                                                ),
+                                            )
+                                            .changed()
+                                        {
+                                            self.mark_cfg_dirty();
                                         }
                                     }
                                 }
-                                ProviderKind::AntigravityCli
-                                | ProviderKind::GeminiCli
-                                | ProviderKind::ClaudeCli
-                                | ProviderKind::CodexCli => {
+
+                                if let Some((ok, msg)) = &self.connection_status {
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
-                                        if let Some(b) = self.detection.find_kind(self.cfg.provider) {
-                                            ui_kit::status_dot(ui, ui_kit::OK, false);
-                                            ui.label(RichText::new("Detectado").small().color(ui_kit::OK))
-                                                .on_hover_text(&b.detail);
+                                        if *ok {
+                                            ui_kit::icon_check(ui, ui_kit::OK);
                                         } else {
-                                            ui_kit::status_dot(ui, ui_kit::WARN, false);
-                                            ui.label(RichText::new("No encontrado").small().color(ui_kit::WARN));
+                                            ui_kit::icon_cross(ui, ui_kit::ERR);
                                         }
-                                        ui.add_space(8.0);
-                                        if ui
-                                            .add_enabled(
-                                                !self.running,
-                                                egui::TextEdit::singleline(&mut self.cfg.cli_model)
-                                                    .desired_width(f32::INFINITY)
-                                                    .hint_text("Modelo (por defecto)"),
-                                            )
-                                            .changed()
-                                        {
-                                            self.mark_cfg_dirty();
-                                        }
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .small()
+                                                .color(if *ok { ui_kit::OK } else { ui_kit::ERR }),
+                                        );
                                     });
                                 }
-                                ProviderKind::LmStudio => {
-                                    ui.add_space(6.0);
-                                    egui::Grid::new("lm_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                                        ui.label(RichText::new("URL").small().color(ui_kit::TEXT_SECONDARY));
-                                        if ui
-                                            .add_enabled(
-                                                !self.running,
-                                                egui::TextEdit::singleline(&mut self.cfg.lmstudio_base_url)
-                                                    .desired_width(f32::INFINITY),
-                                            )
-                                            .changed()
-                                        {
-                                            self.mark_cfg_dirty();
-                                        }
-                                        ui.end_row();
-
-                                        ui.label(RichText::new("Modelo").small().color(ui_kit::TEXT_SECONDARY));
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    !self.running,
-                                                    egui::TextEdit::singleline(&mut self.cfg.lmstudio_model)
-                                                        .desired_width(160.0)
-                                                        .hint_text("Automático"),
-                                                )
-                                                .changed()
-                                            {
-                                                self.mark_cfg_dirty();
-                                            }
-                                            if ui_kit::secondary_button(ui, !self.running, "Detectar").clicked() {
-                                                let url = self.cfg.lmstudio_base_url.clone();
-                                                let tx = self.ui_tx.clone();
-                                                self.rt.spawn(async move {
-                                                    let _ = tx.send(AsyncUiMsg::LmStudioModels(
-                                                        LlmClient::list_lmstudio_models(&url).await,
-                                                    ));
-                                                });
-                                            }
-                                        });
-                                        ui.end_row();
-                                    });
-                                    if !self.lmstudio_models.is_empty() {
-                                        let mut picked = None;
-                                        ui.horizontal_wrapped(|ui| {
-                                            for m in &self.lmstudio_models {
-                                                if ui
-                                                    .add_enabled(!self.running, egui::Button::new(RichText::new(m).small()))
-                                                    .clicked()
-                                                {
-                                                    picked = Some(m.clone());
-                                                }
-                                            }
-                                        });
-                                        if let Some(m) = picked {
-                                            self.cfg.lmstudio_model = m;
-                                            self.mark_cfg_dirty();
-                                        }
-                                    }
-                                }
-                                ProviderKind::Ollama => {
-                                    ui.add_space(6.0);
-                                    egui::Grid::new("ol_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                                        ui.label(RichText::new("URL").small().color(ui_kit::TEXT_SECONDARY));
-                                        if ui
-                                            .add_enabled(
-                                                !self.running,
-                                                egui::TextEdit::singleline(&mut self.cfg.ollama_base_url)
-                                                    .desired_width(f32::INFINITY),
-                                            )
-                                            .changed()
-                                        {
-                                            self.mark_cfg_dirty();
-                                        }
-                                        ui.end_row();
-
-                                        ui.label(RichText::new("Modelo").small().color(ui_kit::TEXT_SECONDARY));
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    !self.running,
-                                                    egui::TextEdit::singleline(&mut self.cfg.ollama_model)
-                                                        .desired_width(160.0),
-                                                )
-                                                .changed()
-                                            {
-                                                self.mark_cfg_dirty();
-                                            }
-                                            if ui_kit::secondary_button(ui, !self.running, "Detectar").clicked() {
-                                                let url = self.cfg.ollama_base_url.clone();
-                                                let tx = self.ui_tx.clone();
-                                                self.rt.spawn(async move {
-                                                    let _ = tx.send(AsyncUiMsg::OllamaModels(
-                                                        LlmClient::list_ollama_models(&url).await,
-                                                    ));
-                                                });
-                                            }
-                                        });
-                                        ui.end_row();
-                                    });
-                                    if !self.ollama_models.is_empty() {
-                                        let mut picked = None;
-                                        ui.horizontal_wrapped(|ui| {
-                                            for m in &self.ollama_models {
-                                                if ui
-                                                    .add_enabled(!self.running, egui::Button::new(RichText::new(m).small()))
-                                                    .clicked()
-                                                {
-                                                    picked = Some(m.clone());
-                                                }
-                                            }
-                                        });
-                                        if let Some(m) = picked {
-                                            self.cfg.ollama_model = m;
-                                            self.mark_cfg_dirty();
-                                        }
-                                    }
-                                }
-                                ProviderKind::Gemini => {
-                                    ui.add_space(6.0);
-                                    egui::Grid::new("gem_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                                        ui.label(RichText::new("API Key").small().color(ui_kit::TEXT_SECONDARY));
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    !self.running,
-                                                    egui::TextEdit::singleline(&mut self.cfg.gemini_api_key)
-                                                        .password(!self.show_api_key)
-                                                        .desired_width(185.0)
-                                                        .hint_text("AIza... o $GEMINI_API_KEY"),
-                                                )
-                                                .changed()
-                                            {
-                                                self.mark_cfg_dirty();
-                                            }
-                                            ui.checkbox(&mut self.show_api_key, "Ver");
-                                        });
-                                        ui.end_row();
-
-                                        ui.label(RichText::new("Modelo").small().color(ui_kit::TEXT_SECONDARY));
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    !self.running,
-                                                    egui::TextEdit::singleline(&mut self.cfg.gemini_model)
-                                                        .desired_width(150.0),
-                                                )
-                                                .changed()
-                                            {
-                                                self.mark_cfg_dirty();
-                                            }
-                                            if ui_kit::ghost_button(ui, !self.running, "2.5-flash").clicked() {
-                                                self.cfg.gemini_model = "gemini-2.5-flash".to_string();
-                                                self.mark_cfg_dirty();
-                                            }
-                                            if ui_kit::ghost_button(ui, !self.running, "2.5-pro").clicked() {
-                                                self.cfg.gemini_model = "gemini-2.5-pro".to_string();
-                                                self.mark_cfg_dirty();
-                                            }
-                                        });
-                                        ui.end_row();
-                                    });
-                                    if ui
-                                        .add_enabled(
-                                            !self.running,
-                                            egui::Checkbox::new(&mut self.cfg.remember_api_keys, "Guardar clave localmente"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.mark_cfg_dirty();
-                                    }
-                                }
-                                ProviderKind::OpenAiCompatible => {
-                                    ui.add_space(6.0);
-                                    egui::Grid::new("oai_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                                        ui.label(RichText::new("URL").small().color(ui_kit::TEXT_SECONDARY));
-                                        if ui
-                                            .add_enabled(
-                                                !self.running,
-                                                egui::TextEdit::singleline(&mut self.cfg.openai_base_url)
-                                                    .desired_width(f32::INFINITY),
-                                            )
-                                            .changed()
-                                        {
-                                            self.mark_cfg_dirty();
-                                        }
-                                        ui.end_row();
-
-                                        ui.label(RichText::new("API Key").small().color(ui_kit::TEXT_SECONDARY));
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    !self.running,
-                                                    egui::TextEdit::singleline(&mut self.cfg.openai_api_key)
-                                                        .password(!self.show_api_key)
-                                                        .desired_width(185.0)
-                                                        .hint_text("sk-..."),
-                                                )
-                                                .changed()
-                                            {
-                                                self.mark_cfg_dirty();
-                                            }
-                                            ui.checkbox(&mut self.show_api_key, "Ver");
-                                        });
-                                        ui.end_row();
-
-                                        ui.label(RichText::new("Modelo").small().color(ui_kit::TEXT_SECONDARY));
-                                        if ui
-                                            .add_enabled(
-                                                !self.running,
-                                                egui::TextEdit::singleline(&mut self.cfg.openai_model)
-                                                    .desired_width(f32::INFINITY),
-                                            )
-                                            .changed()
-                                        {
-                                            self.mark_cfg_dirty();
-                                        }
-                                        ui.end_row();
-                                    });
-                                    if ui
-                                        .add_enabled(
-                                            !self.running,
-                                            egui::Checkbox::new(&mut self.cfg.remember_api_keys, "Guardar clave localmente"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.mark_cfg_dirty();
-                                    }
-                                }
-                            }
-
-                            if let Some((ok, msg)) = &self.connection_status {
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if *ok {
-                                        ui_kit::icon_check(ui, ui_kit::OK);
-                                    } else {
-                                        ui_kit::icon_cross(ui, ui_kit::ERR);
-                                    }
-                                    ui.label(
-                                        RichText::new(msg)
-                                            .small()
-                                            .color(if *ok { ui_kit::OK } else { ui_kit::ERR }),
-                                    );
-                                });
                             }
                         });
 
@@ -2296,162 +3207,249 @@ impl eframe::App for TraductorApp {
 
                         // Guidelines & Advanced Card
                         ui_kit::card(&mut cols[1], |ui| {
-                            ui_kit::section_title(ui, "Opciones");
+                            ui_kit::section_title(ui, t(lang, "Opciones", "Options"));
                             ui.add_space(6.0);
 
-                            if ui
-                                .add_enabled(
-                                    !self.running,
-                                    egui::Checkbox::new(
-                                        &mut self.cfg.include_guidelines,
-                                        "Actualizar guías clínicas vigentes",
-                                    ),
-                                )
-                                .on_hover_text("Añade sección de recomendaciones ESC / AHA / ACC / EHRA al final de cada capítulo")
-                                .changed()
-                            {
-                                self.mark_cfg_dirty();
+                            if self.cfg.processing_mode.uses_ai() {
+                                if ui
+                                    .add_enabled(
+                                        !self.running,
+                                        egui::Checkbox::new(
+                                            &mut self.cfg.include_guidelines,
+                                            t(
+                                                lang,
+                                                "Actualizar guías clínicas vigentes",
+                                                "Include current clinical guidelines",
+                                            ),
+                                        ),
+                                    )
+                                    .on_hover_text(t(
+                                        lang,
+                                        "Añade sección de recomendaciones ESC / AHA / ACC / EHRA al final de cada capítulo",
+                                        "Adds an ESC / AHA / ACC / EHRA guideline update section at the end of each chapter",
+                                    ))
+                                    .changed()
+                                {
+                                    self.mark_cfg_dirty();
+                                }
+
+                                if self.cfg.include_guidelines {
+                                    ui.indent("guias_indent", |ui| {
+                                        ui.horizontal(|ui| {
+                                            if let Some(gp) = &self.custom_guidelines_path.clone() {
+                                                let gname = gp
+                                                    .file_name()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or("guidelines.md");
+                                                ui.label(
+                                                    RichText::new(gname)
+                                                        .small()
+                                                        .color(ui_kit::ACCENT),
+                                                );
+                                                if ui_kit::ghost_button(ui, !self.running, "x")
+                                                    .clicked()
+                                                {
+                                                    self.custom_guidelines_path = None;
+                                                }
+                                            } else if ui_kit::secondary_button(
+                                                ui,
+                                                !self.running,
+                                                t(
+                                                    lang,
+                                                    "Cargar .md propio...",
+                                                    "Load custom .md...",
+                                                ),
+                                            )
+                                            .clicked()
+                                            {
+                                                if let Some(p) = rfd::FileDialog::new()
+                                                    .set_title(t(
+                                                        lang,
+                                                        "Seleccionar archivo de guías",
+                                                        "Select guidelines file",
+                                                    ))
+                                                    .add_filter(
+                                                        t(lang, "Markdown / Texto", "Markdown / Text"),
+                                                        &["md", "txt"],
+                                                    )
+                                                    .pick_file()
+                                                {
+                                                    self.custom_guidelines_path = Some(p);
+                                                }
+                                            }
+
+                                            if self.cfg.provider == ProviderKind::Gemini {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.running,
+                                                        egui::Checkbox::new(
+                                                            &mut self
+                                                                .cfg
+                                                                .gemini_use_search_grounding,
+                                                            t(
+                                                                lang,
+                                                                "Búsqueda web",
+                                                                "Web search",
+                                                            ),
+                                                        ),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.mark_cfg_dirty();
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
+
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
                             }
 
-                            if self.cfg.include_guidelines {
-                                ui.indent("guias_indent", |ui| {
-                                    ui.horizontal(|ui| {
-                                        if let Some(gp) = &self.custom_guidelines_path.clone() {
-                                            let gname = gp
-                                                .file_name()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or("guias.md");
-                                            ui.label(RichText::new(gname).small().color(ui_kit::ACCENT));
-                                            if ui_kit::ghost_button(ui, !self.running, "x").clicked() {
-                                                self.custom_guidelines_path = None;
-                                            }
-                                        } else if ui_kit::secondary_button(ui, !self.running, "Cargar .md propio...").clicked() {
-                                            if let Some(p) = rfd::FileDialog::new()
-                                                .set_title("Seleccionar archivo de guías")
-                                                .add_filter("Markdown / Texto", &["md", "txt"])
-                                                .pick_file()
-                                            {
-                                                self.custom_guidelines_path = Some(p);
-                                            }
-                                        }
+                            let comp_short = compression_short(lang, self.cfg.compression);
+                            let adv_summary = if self.cfg.processing_mode.uses_ai() {
+                                format!(
+                                    "{}  ·  {comp_short} · {} DPI · {} {}",
+                                    t(lang, "Avanzado", "Advanced"),
+                                    self.cfg.dpi,
+                                    self.cfg.concurrency,
+                                    t(lang, "hilos", "threads")
+                                )
+                            } else {
+                                format!(
+                                    "{}  ·  {comp_short} · {} DPI",
+                                    t(lang, "Avanzado", "Advanced"),
+                                    self.cfg.dpi
+                                )
+                            };
+                            egui::CollapsingHeader::new(
+                                RichText::new(adv_summary)
+                                    .small()
+                                    .color(ui_kit::TEXT_SECONDARY),
+                            )
+                            .id_salt("adv_collapse")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                egui::Grid::new("adv_grid")
+                                    .num_columns(2)
+                                    .spacing([10.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(t(lang, "Capítulos", "Chapters"))
+                                                .small()
+                                                .color(ui_kit::TEXT_SECONDARY),
+                                        );
+                                        ui.add_enabled(
+                                            !self.running,
+                                            egui::TextEdit::singleline(
+                                                &mut self.chapter_range_expr,
+                                            )
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text(t(
+                                                lang,
+                                                "Todos (o ej. 1-3, 5)",
+                                                "All (or e.g. 1-3, 5)",
+                                            )),
+                                        );
+                                        ui.end_row();
 
-                                        if self.cfg.provider == ProviderKind::Gemini {
+                                        if self.cfg.processing_mode.uses_ai() {
+                                            ui.label(
+                                                RichText::new(t(
+                                                    lang,
+                                                    "Concurrencia",
+                                                    "Concurrency",
+                                                ))
+                                                .small()
+                                                .color(ui_kit::TEXT_SECONDARY),
+                                            );
                                             if ui
                                                 .add_enabled(
                                                     !self.running,
-                                                    egui::Checkbox::new(
-                                                        &mut self.cfg.gemini_use_search_grounding,
-                                                        "Búsqueda web",
+                                                    egui::Slider::new(
+                                                        &mut self.cfg.concurrency,
+                                                        1..=6,
                                                     ),
                                                 )
                                                 .changed()
                                             {
                                                 self.mark_cfg_dirty();
                                             }
+                                            ui.end_row();
                                         }
+
+                                        ui.label(
+                                            RichText::new(t(
+                                                lang,
+                                                "Figuras (DPI)",
+                                                "Figures (DPI)",
+                                            ))
+                                            .small()
+                                            .color(ui_kit::TEXT_SECONDARY),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.running,
+                                                egui::Slider::new(&mut self.cfg.dpi, 150..=300),
+                                            )
+                                            .changed()
+                                        {
+                                            self.mark_cfg_dirty();
+                                        }
+                                        ui.end_row();
+
+                                        ui.label(
+                                            RichText::new(t(lang, "Imágenes", "Images"))
+                                                .small()
+                                                .color(ui_kit::TEXT_SECONDARY),
+                                        );
+                                        let prev_comp = self.cfg.compression;
+                                        ui.add_enabled_ui(!self.running, |ui| {
+                                            egui::ComboBox::from_id_salt("img_comp_combo")
+                                                .selected_text(compression_label(
+                                                    lang,
+                                                    self.cfg.compression,
+                                                ))
+                                                .show_ui(ui, |ui| {
+                                                    for comp in [
+                                                        ImageCompression::WebpHybrid90,
+                                                        ImageCompression::WebpLossless,
+                                                        ImageCompression::PngOriginal,
+                                                    ] {
+                                                        ui.selectable_value(
+                                                            &mut self.cfg.compression,
+                                                            comp,
+                                                            compression_label(lang, comp),
+                                                        );
+                                                    }
+                                                });
+                                        });
+                                        if self.cfg.compression != prev_comp {
+                                            self.mark_cfg_dirty();
+                                        }
+                                        ui.end_row();
                                     });
-                                });
-                            }
 
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-
-                            let comp_short = match self.cfg.compression {
-                                ImageCompression::WebpHybrid90 => "WebP 90",
-                                ImageCompression::WebpLossless => "WebP lossless",
-                                ImageCompression::PngOriginal => "PNG",
-                            };
-                            let adv_summary = format!(
-                                "Avanzado  ·  {comp_short} · {} DPI · {} hilos",
-                                self.cfg.dpi, self.cfg.concurrency
-                            );
-                            egui::CollapsingHeader::new(
-                                RichText::new(adv_summary).small().color(ui_kit::TEXT_SECONDARY),
-                            )
-                            .id_salt("adv_collapse")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                ui.add_space(4.0);
-                                egui::Grid::new("adv_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                                    ui.label(RichText::new("Capítulos").small().color(ui_kit::TEXT_SECONDARY));
-                                    ui.add_enabled(
-                                        !self.running,
-                                        egui::TextEdit::singleline(&mut self.chapter_range_expr)
-                                            .desired_width(f32::INFINITY)
-                                            .hint_text("Todos (o ej. 1-3, 5)"),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label(RichText::new("Concurrencia").small().color(ui_kit::TEXT_SECONDARY));
+                                if self.cfg.processing_mode.uses_ai() {
+                                    ui.add_space(4.0);
                                     if ui
                                         .add_enabled(
                                             !self.running,
-                                            egui::Slider::new(&mut self.cfg.concurrency, 1..=6),
+                                            egui::Checkbox::new(
+                                                &mut self.cfg.resume_existing,
+                                                t(
+                                                    lang,
+                                                    "Reanudar progreso previo",
+                                                    "Resume previous progress",
+                                                ),
+                                            ),
                                         )
                                         .changed()
                                     {
                                         self.mark_cfg_dirty();
                                     }
-                                    ui.end_row();
-
-                                    ui.label(RichText::new("Figuras (DPI)").small().color(ui_kit::TEXT_SECONDARY));
-                                    if ui
-                                        .add_enabled(
-                                            !self.running,
-                                            egui::Slider::new(&mut self.cfg.dpi, 150..=300),
-                                        )
-                                        .changed()
-                                    {
-                                        self.mark_cfg_dirty();
-                                    }
-                                    ui.end_row();
-
-                                    ui.label(RichText::new("Imágenes").small().color(ui_kit::TEXT_SECONDARY));
-                                    let prev_comp = self.cfg.compression;
-                                    ui.add_enabled_ui(!self.running, |ui| {
-                                        egui::ComboBox::from_id_salt("img_comp_combo")
-                                            .selected_text(match self.cfg.compression {
-                                                ImageCompression::WebpHybrid90 => "WebP híbrido 90",
-                                                ImageCompression::WebpLossless => "WebP sin pérdida",
-                                                ImageCompression::PngOriginal => "PNG original",
-                                            })
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut self.cfg.compression,
-                                                    ImageCompression::WebpHybrid90,
-                                                    "WebP híbrido 90",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut self.cfg.compression,
-                                                    ImageCompression::WebpLossless,
-                                                    "WebP sin pérdida",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut self.cfg.compression,
-                                                    ImageCompression::PngOriginal,
-                                                    "PNG original",
-                                                );
-                                            });
-                                    });
-                                    if self.cfg.compression != prev_comp {
-                                        self.mark_cfg_dirty();
-                                    }
-                                    ui.end_row();
-                                });
-
-                                ui.add_space(4.0);
-                                if ui
-                                    .add_enabled(
-                                        !self.running,
-                                        egui::Checkbox::new(
-                                            &mut self.cfg.resume_existing,
-                                            "Reanudar progreso previo",
-                                        ),
-                                    )
-                                    .changed()
-                                {
-                                    self.mark_cfg_dirty();
                                 }
                             });
                         });
@@ -2498,7 +3496,10 @@ fn main() -> eframe::Result<()> {
                         std::process::exit(0);
                     }
                     Ok(o) => {
-                        eprintln!("python_deps_error={}", String::from_utf8_lossy(&o.stderr).trim());
+                        eprintln!(
+                            "python_deps_error={}",
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        );
                         std::process::exit(2);
                     }
                     Err(e) => {
@@ -2519,7 +3520,8 @@ fn main() -> eframe::Result<()> {
         .find(|a| !a.starts_with('-'))
         .map(PathBuf::from);
 
-    let window_title = format!("Traductor PDF a HTML v{APP_VERSION}");
+    let cfg_lang = AppConfig::load().ui_language;
+    let window_title = format!("{} v{APP_VERSION}", app_title(cfg_lang));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1060.0, 695.0])

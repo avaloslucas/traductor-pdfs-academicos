@@ -137,6 +137,44 @@ pub const THEMES: &[ThemeSpec] = &[
     },
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UiLanguage {
+    #[default]
+    Es,
+    En,
+}
+
+impl UiLanguage {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Es => "es",
+            Self::En => "en",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProcessingMode {
+    #[default]
+    TranslateEs,
+    DirectHtmlNoAi,
+    FormatWithAiOriginal,
+}
+
+impl ProcessingMode {
+    pub fn uses_ai(self) -> bool {
+        !matches!(self, Self::DirectHtmlNoAi)
+    }
+
+    pub fn cache_tag(self) -> &'static str {
+        match self {
+            Self::TranslateEs => "es",
+            Self::DirectHtmlNoAi => "direct",
+            Self::FormatWithAiOriginal => "fmt",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CoverMode {
     PdfImage,
@@ -175,6 +213,7 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Automático (usa la IA ya instalada en tu PC)",
@@ -189,6 +228,7 @@ impl ProviderKind {
         }
     }
 
+    #[allow(dead_code)]
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Auto => "Automático",
@@ -214,6 +254,8 @@ impl ProviderKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub ui_language: UiLanguage,
+    pub processing_mode: ProcessingMode,
     pub provider: ProviderKind,
     pub cli_model: String,
     pub gemini_api_key: String,
@@ -243,6 +285,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            ui_language: UiLanguage::Es,
+            processing_mode: ProcessingMode::TranslateEs,
             provider: ProviderKind::Auto,
             cli_model: String::new(),
             gemini_api_key: String::new(),

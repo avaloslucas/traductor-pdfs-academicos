@@ -91,7 +91,7 @@ impl RuntimePaths {
         })
     }
 
-    pub fn work_dir_for_pdf(&self, pdf_path: &Path) -> PathBuf {
+    pub fn work_dir_for_pdf(&self, pdf_path: &Path, mode_tag: &str) -> PathBuf {
         let canonical = std::fs::canonicalize(pdf_path).unwrap_or_else(|_| pdf_path.to_path_buf());
         let stem = canonical
             .file_stem()
@@ -114,15 +114,16 @@ impl RuntimePaths {
         let short_slug: String = slug.chars().take(42).collect();
 
         let file_len = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
-        let key = format!("{}|{}", canonical.to_string_lossy(), file_len);
+        let key = format!("{}|{}|{}", canonical.to_string_lossy(), file_len, mode_tag);
         let h = fnv1a_64(key.as_bytes());
         self.cache_root.join("trabajos").join(format!(
-            "{}-{:08x}",
+            "{}-{}-{:08x}",
             if short_slug.is_empty() {
                 "libro"
             } else {
                 &short_slug
             },
+            mode_tag,
             (h & 0xffff_ffff) as u32
         ))
     }

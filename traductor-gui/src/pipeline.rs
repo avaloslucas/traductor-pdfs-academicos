@@ -1,8 +1,10 @@
-use crate::config::{AppConfig, CoverMode, ImageCompression};
+use crate::config::{AppConfig, CoverMode, ImageCompression, ProcessingMode, UiLanguage};
 use crate::detect::DetectedBackend;
+use crate::i18n::t;
 use crate::llm::{
-    build_guidelines_prompt, build_translation_prompt, strip_markdown_fences, CancelSignal,
-    LlmClient, SYSTEM_PROMPT_TRANSLATE,
+    build_format_only_prompt, build_guidelines_prompt, build_translation_prompt,
+    strip_markdown_fences, CancelSignal, LlmClient, SYSTEM_PROMPT_FORMAT_ONLY,
+    SYSTEM_PROMPT_TRANSLATE,
 };
 use crate::runtime::{parse_chapter_range, sanitize_filename, RuntimePaths};
 use serde::Deserialize;
@@ -62,6 +64,8 @@ pub struct JobRequest {
     pub compression: ImageCompression,
     pub concurrency: usize,
     pub resume_existing: bool,
+    pub processing_mode: ProcessingMode,
+    pub ui_language: UiLanguage,
     pub config: AppConfig,
     pub detected_backend: Option<DetectedBackend>,
 }
@@ -96,6 +100,7 @@ impl PhaseId {
         PhaseId::Package,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             PhaseId::Extract => "Extracción",
@@ -300,15 +305,32 @@ async fn run_pipeline_inner(
         }
     };
 
-    let llm = LlmClient::new(req.config.clone(), req.detected_backend.clone())?;
-    llm.validate_settings()?;
-    let _ = tx.send(PipelineEvent::Log(format!(
-        "Motor de IA activo: {}",
-        llm.active_backend_label()
-    )));
+    let lang = req.ui_language;
+    let mode = req.processing_mode;
+
+    let llm: Option<LlmClient> = if mode.uses_ai() {
+        let client = LlmClient::new(req.config.clone(), req.detected_backend.clone())?;
+        client.validate_settings()?;
+        let _ = tx.send(PipelineEvent::Log(format!(
+            "{}: {}",
+            t(lang, "Motor de IA activo", "Active AI engine"),
+            client.active_backend_label()
+        )));
+        Some(client)
+    } else {
+        let _ = tx.send(PipelineEvent::Log(
+            t(
+                lang,
+                "Modo directo PDF -> HTML sin IA (100 % offline, conserva idioma original).",
+                "Direct PDF -> HTML mode without AI (100% offline, preserves original language).",
+            )
+            .to_string(),
+        ));
+        None
+    };
 
     let selected_chapters = parse_chapter_range(&req.chapter_range_expr)?;
-    let work_dir = paths.work_dir_for_pdf(&req.pdf_path);
+    let work_dir = paths.work_dir_for_pdf(&req.pdf_path, mode.cache_tag());
     let base_str = work_dir.to_string_lossy().to_string();
 
     if !req.resume_existing && work_dir.exists() {
@@ -378,7 +400,12 @@ async fn run_pipeline_inner(
         status: PhaseStatus::Active,
     });
     let _ = tx.send(PipelineEvent::Stage {
-        title: "Extrayendo texto, referencias y figuras...".to_string(),
+        title: t(
+            lang,
+            "Extrayendo texto, referencias y figuras...",
+            "Extracting text, references, and figures...",
+        )
+        .to_string(),
         progress: 0.08,
     });
 
@@ -430,362 +457,492 @@ async fn run_pipeline_inner(
         );
     }
 
-    // Stage 2: Split long chapters into LLM/CLI-safe chunks (~6k target, >9k split)
-    let _ = tx.send(PipelineEvent::PhaseUpdate {
-        phase: PhaseId::Split,
-        status: PhaseStatus::Active,
-    });
-    let _ = tx.send(PipelineEvent::Stage {
-        title: "Preparando fragmentos de capítulos largos...".to_string(),
-        progress: 0.14,
-    });
-    let mut split_args = vec![
-        "--base-dir".to_string(),
-        base_str.clone(),
-        "--target-words".to_string(),
-        "6000".to_string(),
-        "--max-words".to_string(),
-        "9000".to_string(),
-    ];
-    for c in &chapters {
-        split_args.push(c.chapter.to_string());
-    }
-    run_python(&paths, "dividir_fuente.py", &split_args, &cancel, &tx).await?;
-    let _ = tx.send(PipelineEvent::PhaseUpdate {
-        phase: PhaseId::Split,
-        status: PhaseStatus::Done,
-    });
-    check_cancel()?;
+    let mut chunked_chapters: Vec<u32> = Vec::new();
 
-    // Stage 3: Clinical guidelines (optional)
-    let guidelines_file = work_dir.join("guias/guias_actualizadas.md");
-    let guidelines_md: Option<String> = if req.include_guidelines {
+    if !mode.uses_ai() {
+        // Direct offline PDF -> HTML conversion without AI
         let _ = tx.send(PipelineEvent::PhaseUpdate {
-            phase: PhaseId::Guidelines,
-            status: PhaseStatus::Active,
+            phase: PhaseId::Split,
+            status: PhaseStatus::Skipped,
         });
-        let _ = tx.send(PipelineEvent::Stage {
-            title: "Compilando guías clínicas vigentes...".to_string(),
-            progress: 0.18,
-        });
-        let cached_guias = if req.resume_existing && guidelines_file.exists() {
-            std::fs::read_to_string(&guidelines_file)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        } else {
-            None
-        };
-        let loaded = if let Some(custom_g) = &req.custom_guidelines_path {
-            let content = std::fs::read_to_string(custom_g)
-                .map_err(|e| format!("Error leyendo archivo de guías: {e}"))?;
-            let _ = std::fs::write(&guidelines_file, &content);
-            let _ = tx.send(PipelineEvent::Log(format!(
-                "Guías clínicas cargadas desde {}",
-                custom_g.display()
-            )));
-            Some(content)
-        } else if let Some(content) = cached_guias {
-            let _ = tx.send(PipelineEvent::Log(
-                "Reutilizando guias_actualizadas.md de la sesión previa.".to_string(),
-            ));
-            Some(content)
-        } else {
-            let titles: Vec<String> = chapters.iter().map(|c| c.title_en.clone()).collect();
-            let prompt = build_guidelines_prompt(&req.book_title, &titles);
-            let _ = tx.send(PipelineEvent::Log(
-                "Consultando guías clínicas vigentes...".to_string(),
-            ));
-            match llm
-                .complete(
-                    "Eres un especialista en medicina basada en la evidencia. Compila solo guías y recomendaciones reales y verificables.",
-                    &prompt,
-                    true,
-                    &cancel,
-                )
-                .await
-            {
-                Ok(md) => {
-                    let _ = std::fs::write(&guidelines_file, &md);
-                    let _ = tx.send(PipelineEvent::Log(format!(
-                        "Guías compiladas ({} caracteres).",
-                        md.len()
-                    )));
-                    Some(md)
-                }
-                Err(e) if cancel.is_cancelled() || e == "CANCELADO" => {
-                    return Err("CANCELADO".to_string());
-                }
-                Err(e) => {
-                    let _ = tx.send(PipelineEvent::Log(format!(
-                        "AVISO: No se pudieron compilar guías automáticamente ({e}). Se continúa la traducción."
-                    )));
-                    None
-                }
-            }
-        };
-        let _ = tx.send(PipelineEvent::PhaseUpdate {
-            phase: PhaseId::Guidelines,
-            status: PhaseStatus::Done,
-        });
-        loaded
-    } else {
         let _ = tx.send(PipelineEvent::PhaseUpdate {
             phase: PhaseId::Guidelines,
             status: PhaseStatus::Skipped,
         });
-        None
-    };
 
-    check_cancel()?;
+        let plan: Vec<UnitProgressInfo> = chapters
+            .iter()
+            .map(|ch| UnitProgressInfo {
+                cap: ch.chapter,
+                part: 1,
+                total_parts: 1,
+                title_en: ch.title_en.clone(),
+                status: UnitStatus::Pending,
+                detail: t(lang, "En cola", "Queued").to_string(),
+            })
+            .collect();
+        let _ = tx.send(PipelineEvent::UnitsPlan(plan));
+        let _ = tx.send(PipelineEvent::PhaseUpdate {
+            phase: PhaseId::Translate,
+            status: PhaseStatus::Active,
+        });
 
-    // Build translation work queue
-    struct UnitTask {
-        index: usize,
-        cap: u32,
-        title_en: String,
-        part_idx: usize,
-        total_parts: usize,
-        src_path: PathBuf,
-        out_path: PathBuf,
-    }
+        let total_caps = chapters.len();
+        for (idx, ch) in chapters.iter().enumerate() {
+            check_cancel()?;
+            let _ = tx.send(PipelineEvent::UnitUpdate {
+                index: idx,
+                status: UnitStatus::Running,
+                detail: t(lang, "Convirtiendo", "Converting").to_string(),
+            });
+            let frac = 0.20 + 0.65 * (idx as f32 / total_caps.max(1) as f32);
+            let _ = tx.send(PipelineEvent::Stage {
+                title: format!(
+                    "{} ({}/{total_caps})...",
+                    t(lang, "Convirtiendo a HTML", "Converting to HTML"),
+                    idx + 1
+                ),
+                progress: frac,
+            });
+            let conv_args = vec![
+                "--base-dir".to_string(),
+                base_str.clone(),
+                "--titulo".to_string(),
+                req.book_title.clone(),
+                "--lang".to_string(),
+                lang.code().to_string(),
+                ch.chapter.to_string(),
+            ];
+            run_python(&paths, "convertir_directo.py", &conv_args, &cancel, &tx).await?;
+            let art_len = std::fs::metadata(work_dir.join("work").join(&ch.slug).join("article.html"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let _ = tx.send(PipelineEvent::UnitUpdate {
+                index: idx,
+                status: UnitStatus::Done,
+                detail: format!("{:.1} KB", art_len as f64 / 1024.0),
+            });
+        }
+        let _ = tx.send(PipelineEvent::PhaseUpdate {
+            phase: PhaseId::Translate,
+            status: PhaseStatus::Done,
+        });
+        check_cancel()?;
+    } else {
+        let llm = llm.expect("LlmClient required for AI modes");
 
-    let mut units = Vec::new();
-    let mut chunked_chapters = Vec::new();
-    for ch in &chapters {
-        let cdir = work_dir.join("work").join(&ch.slug);
-        let chunks_json = cdir.join("chunks/chunks.json");
-        if chunks_json.exists() {
-            let txt = std::fs::read_to_string(&chunks_json)
-                .map_err(|e| format!("Error leyendo {}: {e}", chunks_json.display()))?;
-            let parts: Vec<ChunkMeta> = serde_json::from_str(&txt)
-                .map_err(|e| format!("chunks.json inválido: {e}"))?;
-            let total_parts = parts.len();
-            chunked_chapters.push(ch.chapter);
-            for pm in parts {
+        // Stage 2: Split long chapters into LLM/CLI-safe chunks (~6k target, >9k split)
+        let _ = tx.send(PipelineEvent::PhaseUpdate {
+            phase: PhaseId::Split,
+            status: PhaseStatus::Active,
+        });
+        let _ = tx.send(PipelineEvent::Stage {
+            title: t(
+                lang,
+                "Preparando fragmentos de capítulos largos...",
+                "Chunking long chapters...",
+            )
+            .to_string(),
+            progress: 0.14,
+        });
+        let mut split_args = vec![
+            "--base-dir".to_string(),
+            base_str.clone(),
+            "--target-words".to_string(),
+            "6000".to_string(),
+            "--max-words".to_string(),
+            "9000".to_string(),
+        ];
+        for c in &chapters {
+            split_args.push(c.chapter.to_string());
+        }
+        run_python(&paths, "dividir_fuente.py", &split_args, &cancel, &tx).await?;
+        let _ = tx.send(PipelineEvent::PhaseUpdate {
+            phase: PhaseId::Split,
+            status: PhaseStatus::Done,
+        });
+        check_cancel()?;
+
+        // Stage 3: Clinical guidelines (optional)
+        let guidelines_file = work_dir.join("guias/guias_actualizadas.md");
+        let guidelines_md: Option<String> = if req.include_guidelines {
+            let _ = tx.send(PipelineEvent::PhaseUpdate {
+                phase: PhaseId::Guidelines,
+                status: PhaseStatus::Active,
+            });
+            let _ = tx.send(PipelineEvent::Stage {
+                title: t(
+                    lang,
+                    "Compilando guías clínicas vigentes...",
+                    "Compiling current clinical guidelines...",
+                )
+                .to_string(),
+                progress: 0.18,
+            });
+            let cached_guias = if req.resume_existing && guidelines_file.exists() {
+                std::fs::read_to_string(&guidelines_file)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+            let loaded = if let Some(custom_g) = &req.custom_guidelines_path {
+                let content = std::fs::read_to_string(custom_g)
+                    .map_err(|e| format!("Error leyendo archivo de guías: {e}"))?;
+                let _ = std::fs::write(&guidelines_file, &content);
+                let _ = tx.send(PipelineEvent::Log(format!(
+                    "{}: {}",
+                    t(lang, "Guías clínicas cargadas desde", "Clinical guidelines loaded from"),
+                    custom_g.display()
+                )));
+                Some(content)
+            } else if let Some(content) = cached_guias {
+                let _ = tx.send(PipelineEvent::Log(
+                    t(
+                        lang,
+                        "Reutilizando guias_actualizadas.md de la sesión previa.",
+                        "Reusing guias_actualizadas.md from previous session.",
+                    )
+                    .to_string(),
+                ));
+                Some(content)
+            } else {
+                let titles: Vec<String> = chapters.iter().map(|c| c.title_en.clone()).collect();
+                let prompt = build_guidelines_prompt(&req.book_title, &titles);
+                let _ = tx.send(PipelineEvent::Log(
+                    t(
+                        lang,
+                        "Consultando guías clínicas vigentes...",
+                        "Querying current clinical guidelines...",
+                    )
+                    .to_string(),
+                ));
+                match llm
+                    .complete(
+                        "Eres un especialista en medicina basada en la evidencia. Compila solo guías y recomendaciones reales y verificables.",
+                        &prompt,
+                        true,
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(md) => {
+                        let _ = std::fs::write(&guidelines_file, &md);
+                        let _ = tx.send(PipelineEvent::Log(format!(
+                            "{} ({} chars).",
+                            t(lang, "Guías compiladas", "Guidelines compiled"),
+                            md.len()
+                        )));
+                        Some(md)
+                    }
+                    Err(e) if cancel.is_cancelled() || e == "CANCELADO" => {
+                        return Err("CANCELADO".to_string());
+                    }
+                    Err(e) => {
+                        let _ = tx.send(PipelineEvent::Log(format!(
+                            "{} ({e}).",
+                            t(
+                                lang,
+                                "AVISO: No se pudieron compilar guías automáticamente; se continúa el proceso",
+                                "WARNING: Could not compile guidelines automatically; continuing"
+                            )
+                        )));
+                        None
+                    }
+                }
+            };
+            let _ = tx.send(PipelineEvent::PhaseUpdate {
+                phase: PhaseId::Guidelines,
+                status: PhaseStatus::Done,
+            });
+            loaded
+        } else {
+            let _ = tx.send(PipelineEvent::PhaseUpdate {
+                phase: PhaseId::Guidelines,
+                status: PhaseStatus::Skipped,
+            });
+            None
+        };
+
+        check_cancel()?;
+
+        // Build AI work queue
+        struct UnitTask {
+            index: usize,
+            cap: u32,
+            title_en: String,
+            part_idx: usize,
+            total_parts: usize,
+            src_path: PathBuf,
+            out_path: PathBuf,
+        }
+
+        let mut units = Vec::new();
+        for ch in &chapters {
+            let cdir = work_dir.join("work").join(&ch.slug);
+            let chunks_json = cdir.join("chunks/chunks.json");
+            if chunks_json.exists() {
+                let txt = std::fs::read_to_string(&chunks_json)
+                    .map_err(|e| format!("Error leyendo {}: {e}", chunks_json.display()))?;
+                let parts: Vec<ChunkMeta> = serde_json::from_str(&txt)
+                    .map_err(|e| format!("chunks.json inválido: {e}"))?;
+                let total_parts = parts.len();
+                chunked_chapters.push(ch.chapter);
+                for pm in parts {
+                    let idx = units.len();
+                    units.push(UnitTask {
+                        index: idx,
+                        cap: ch.chapter,
+                        title_en: ch.title_en.clone(),
+                        part_idx: pm.part,
+                        total_parts,
+                        src_path: PathBuf::from(pm.file),
+                        out_path: PathBuf::from(pm.out_html),
+                    });
+                }
+            } else {
                 let idx = units.len();
                 units.push(UnitTask {
                     index: idx,
                     cap: ch.chapter,
                     title_en: ch.title_en.clone(),
-                    part_idx: pm.part,
-                    total_parts,
-                    src_path: PathBuf::from(pm.file),
-                    out_path: PathBuf::from(pm.out_html),
+                    part_idx: 1,
+                    total_parts: 1,
+                    src_path: cdir.join("source.txt"),
+                    out_path: cdir.join("article.html"),
                 });
             }
-        } else {
-            let idx = units.len();
-            units.push(UnitTask {
-                index: idx,
-                cap: ch.chapter,
-                title_en: ch.title_en.clone(),
-                part_idx: 1,
-                total_parts: 1,
-                src_path: cdir.join("source.txt"),
-                out_path: cdir.join("article.html"),
-            });
         }
-    }
 
-    let plan: Vec<UnitProgressInfo> = units
-        .iter()
-        .map(|u| UnitProgressInfo {
-            cap: u.cap,
-            part: u.part_idx,
-            total_parts: u.total_parts,
-            title_en: u.title_en.clone(),
-            status: UnitStatus::Pending,
-            detail: "En cola".to_string(),
-        })
-        .collect();
-    let _ = tx.send(PipelineEvent::UnitsPlan(plan));
-    let _ = tx.send(PipelineEvent::PhaseUpdate {
-        phase: PhaseId::Translate,
-        status: PhaseStatus::Active,
-    });
-
-    let total_units = units.len();
-    let _ = tx.send(PipelineEvent::Stage {
-        title: format!("Traduciendo (0/{total_units})..."),
-        progress: 0.20,
-    });
-    let eff_concurrency = if llm.is_active_cli() {
-        req.concurrency.clamp(1, 2)
-    } else {
-        req.concurrency.clamp(1, 8)
-    };
-    let sem = Arc::new(Semaphore::new(eff_concurrency));
-    let done_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
-
-    for unit in units {
-        let sem = sem.clone();
-        let llm = llm.clone();
-        let cancel = cancel.clone();
-        let tx = tx.clone();
-        let done_counter = done_counter.clone();
-        let book_title = req.book_title.clone();
-        let guias_arc = guidelines_md.clone();
-        let include_guias = req.include_guidelines;
-        let resume = req.resume_existing;
-
-        join_set.spawn(async move {
-            if cancel.is_cancelled() {
-                return Err("CANCELADO".to_string());
-            }
-
-            if resume && unit.out_path.is_file() {
-                if let Ok(existing) = std::fs::read_to_string(&unit.out_path) {
-                    if existing.len() > 400
-                        && (existing.contains("</p>") || existing.contains("<h"))
-                    {
-                        let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                        let frac = 0.20 + 0.65 * (done as f32 / total_units.max(1) as f32);
-                        let _ = tx.send(PipelineEvent::UnitUpdate {
-                            index: unit.index,
-                            status: UnitStatus::Resumed,
-                            detail: format!("{:.1} KB", existing.len() as f64 / 1024.0),
-                        });
-                        let _ = tx.send(PipelineEvent::Log(format!(
-                            "Cap. {:02} ({}/{}) reutilizado.",
-                            unit.cap, unit.part_idx, unit.total_parts
-                        )));
-                        let _ = tx.send(PipelineEvent::Stage {
-                            title: format!("Traduciendo ({done}/{total_units})..."),
-                            progress: frac,
-                        });
-                        return Ok(());
-                    }
-                }
-            }
-
-            let _permit = tokio::select! {
-                _ = cancel.cancelled() => return Err("CANCELADO".to_string()),
-                p = sem.acquire_owned() => p.map_err(|_| "Semáforo cerrado".to_string())?,
-            };
-            if cancel.is_cancelled() {
-                return Err("CANCELADO".to_string());
-            }
-
-            let src_txt = std::fs::read_to_string(&unit.src_path)
-                .map_err(|e| format!("Error leyendo fuente {}: {e}", unit.src_path.display()))?;
-            let src_words = src_txt.split_whitespace().count();
-
-            let _ = tx.send(PipelineEvent::UnitUpdate {
-                index: unit.index,
-                status: UnitStatus::Running,
-                detail: format!("~{src_words} pal."),
-            });
-            let _ = tx.send(PipelineEvent::Log(format!(
-                "Traduciendo Cap. {:02} ({}/{}) — {}...",
-                unit.cap, unit.part_idx, unit.total_parts, unit.title_en
-            )));
-
-            let prompt = build_translation_prompt(
-                &book_title,
-                unit.cap,
-                &unit.title_en,
-                unit.part_idx,
-                unit.total_parts,
-                &src_txt,
-                guias_arc.as_deref(),
-                include_guias,
-            );
-
-            let raw_html = match llm
-                .complete(SYSTEM_PROMPT_TRANSLATE, &prompt, false, &cancel)
-                .await
-            {
-                Ok(h) => h,
-                Err(e) => {
-                    if !cancel.is_cancelled() && e != "CANCELADO" {
-                        let _ = tx.send(PipelineEvent::UnitUpdate {
-                            index: unit.index,
-                            status: UnitStatus::Error,
-                            detail: e.chars().take(70).collect(),
-                        });
-                    }
-                    return Err(e);
-                }
-            };
-            if cancel.is_cancelled() {
-                return Err("CANCELADO".to_string());
-            }
-
-            let clean_html = strip_markdown_fences(&raw_html);
-            if let Some(parent) = unit.out_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            // Atomic write so interrupted runs never leave half-written HTML files
-            let tmp_out = unit.out_path.with_extension("html.tmp");
-            std::fs::write(&tmp_out, &clean_html)
-                .map_err(|e| format!("Error escribiendo {}: {e}", tmp_out.display()))?;
-            std::fs::rename(&tmp_out, &unit.out_path)
-                .map_err(|e| format!("Error guardando {}: {e}", unit.out_path.display()))?;
-
-            let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let frac = 0.20 + 0.65 * (done as f32 / total_units.max(1) as f32);
-            let _ = tx.send(PipelineEvent::UnitUpdate {
-                index: unit.index,
-                status: UnitStatus::Done,
-                detail: format!("{:.1} KB", clean_html.len() as f64 / 1024.0),
-            });
-            let _ = tx.send(PipelineEvent::Log(format!(
-                "Cap. {:02} ({}/{}) completado ({} bytes).",
-                unit.cap,
-                unit.part_idx,
-                unit.total_parts,
-                clean_html.len()
-            )));
-            let _ = tx.send(PipelineEvent::Stage {
-                title: format!("Traduciendo ({done}/{total_units})..."),
-                progress: frac,
-            });
-            Ok(())
+        let plan: Vec<UnitProgressInfo> = units
+            .iter()
+            .map(|u| UnitProgressInfo {
+                cap: u.cap,
+                part: u.part_idx,
+                total_parts: u.total_parts,
+                title_en: u.title_en.clone(),
+                status: UnitStatus::Pending,
+                detail: t(lang, "En cola", "Queued").to_string(),
+            })
+            .collect();
+        let _ = tx.send(PipelineEvent::UnitsPlan(plan));
+        let _ = tx.send(PipelineEvent::PhaseUpdate {
+            phase: PhaseId::Translate,
+            status: PhaseStatus::Active,
         });
-    }
 
-    // Drain JoinSet; on ANY error or cancellation, abort all remaining tasks immediately!
-    let mut first_error: Option<String> = None;
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled(), if first_error.is_none() => {
-                first_error = Some("CANCELADO".to_string());
-                join_set.abort_all();
-                break;
-            }
-            next = join_set.join_next() => {
-                match next {
-                    Some(Ok(Ok(()))) => {}
-                    Some(Ok(Err(e))) => {
-                        first_error = Some(e);
-                        cancel.cancel();
-                        join_set.abort_all();
-                        break;
-                    }
-                    Some(Err(join_err)) => {
-                        if !join_err.is_cancelled() {
-                            first_error = Some(format!("Error interno en tarea: {join_err}"));
+        let verb = match mode {
+            ProcessingMode::TranslateEs => t(lang, "Traduciendo", "Translating"),
+            ProcessingMode::FormatWithAiOriginal => t(lang, "Maquetando con IA", "Formatting with AI"),
+            ProcessingMode::DirectHtmlNoAi => t(lang, "Convirtiendo", "Converting"),
+        };
+
+        let total_units = units.len();
+        let _ = tx.send(PipelineEvent::Stage {
+            title: format!("{verb} (0/{total_units})..."),
+            progress: 0.20,
+        });
+        let eff_concurrency = if llm.is_active_cli() {
+            req.concurrency.clamp(1, 2)
+        } else {
+            req.concurrency.clamp(1, 8)
+        };
+        let sem = Arc::new(Semaphore::new(eff_concurrency));
+        let done_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
+
+        for unit in units {
+            let sem = sem.clone();
+            let llm = llm.clone();
+            let cancel = cancel.clone();
+            let tx = tx.clone();
+            let done_counter = done_counter.clone();
+            let book_title = req.book_title.clone();
+            let guias_arc = guidelines_md.clone();
+            let include_guias = req.include_guidelines;
+            let resume = req.resume_existing;
+            let verb_owned = verb.to_string();
+
+            join_set.spawn(async move {
+                if cancel.is_cancelled() {
+                    return Err("CANCELADO".to_string());
+                }
+
+                if resume && unit.out_path.is_file() {
+                    if let Ok(existing) = std::fs::read_to_string(&unit.out_path) {
+                        if existing.len() > 400
+                            && (existing.contains("</p>") || existing.contains("<h"))
+                        {
+                            let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                            let frac = 0.20 + 0.65 * (done as f32 / total_units.max(1) as f32);
+                            let _ = tx.send(PipelineEvent::UnitUpdate {
+                                index: unit.index,
+                                status: UnitStatus::Resumed,
+                                detail: format!("{:.1} KB", existing.len() as f64 / 1024.0),
+                            });
+                            let _ = tx.send(PipelineEvent::Log(format!(
+                                "Cap. {:02} ({}/{}) {}",
+                                unit.cap,
+                                unit.part_idx,
+                                unit.total_parts,
+                                t(lang, "reutilizado.", "reused.")
+                            )));
+                            let _ = tx.send(PipelineEvent::Stage {
+                                title: format!("{verb_owned} ({done}/{total_units})..."),
+                                progress: frac,
+                            });
+                            return Ok(());
                         }
-                        cancel.cancel();
-                        join_set.abort_all();
-                        break;
                     }
-                    None => break,
+                }
+
+                let _permit = tokio::select! {
+                    _ = cancel.cancelled() => return Err("CANCELADO".to_string()),
+                    p = sem.acquire_owned() => p.map_err(|_| "Semáforo cerrado".to_string())?,
+                };
+                if cancel.is_cancelled() {
+                    return Err("CANCELADO".to_string());
+                }
+
+                let src_txt = std::fs::read_to_string(&unit.src_path)
+                    .map_err(|e| format!("Error leyendo fuente {}: {e}", unit.src_path.display()))?;
+                let src_words = src_txt.split_whitespace().count();
+
+                let _ = tx.send(PipelineEvent::UnitUpdate {
+                    index: unit.index,
+                    status: UnitStatus::Running,
+                    detail: format!("~{src_words} {}", t(lang, "pal.", "words")),
+                });
+                let _ = tx.send(PipelineEvent::Log(format!(
+                    "{verb_owned} Cap. {:02} ({}/{}) — {}...",
+                    unit.cap, unit.part_idx, unit.total_parts, unit.title_en
+                )));
+
+                let (sys_prompt, user_prompt) = if mode == ProcessingMode::FormatWithAiOriginal {
+                    (
+                        SYSTEM_PROMPT_FORMAT_ONLY,
+                        build_format_only_prompt(
+                            &book_title,
+                            unit.cap,
+                            &unit.title_en,
+                            unit.part_idx,
+                            unit.total_parts,
+                            &src_txt,
+                            guias_arc.as_deref(),
+                            include_guias,
+                        ),
+                    )
+                } else {
+                    (
+                        SYSTEM_PROMPT_TRANSLATE,
+                        build_translation_prompt(
+                            &book_title,
+                            unit.cap,
+                            &unit.title_en,
+                            unit.part_idx,
+                            unit.total_parts,
+                            &src_txt,
+                            guias_arc.as_deref(),
+                            include_guias,
+                        ),
+                    )
+                };
+
+                let raw_html = match llm
+                    .complete(sys_prompt, &user_prompt, false, &cancel)
+                    .await
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        if !cancel.is_cancelled() && e != "CANCELADO" {
+                            let _ = tx.send(PipelineEvent::UnitUpdate {
+                                index: unit.index,
+                                status: UnitStatus::Error,
+                                detail: e.chars().take(70).collect(),
+                            });
+                        }
+                        return Err(e);
+                    }
+                };
+                if cancel.is_cancelled() {
+                    return Err("CANCELADO".to_string());
+                }
+
+                let clean_html = strip_markdown_fences(&raw_html);
+                if let Some(parent) = unit.out_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp_out = unit.out_path.with_extension("html.tmp");
+                std::fs::write(&tmp_out, &clean_html)
+                    .map_err(|e| format!("Error escribiendo {}: {e}", tmp_out.display()))?;
+                std::fs::rename(&tmp_out, &unit.out_path)
+                    .map_err(|e| format!("Error guardando {}: {e}", unit.out_path.display()))?;
+
+                let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let frac = 0.20 + 0.65 * (done as f32 / total_units.max(1) as f32);
+                let _ = tx.send(PipelineEvent::UnitUpdate {
+                    index: unit.index,
+                    status: UnitStatus::Done,
+                    detail: format!("{:.1} KB", clean_html.len() as f64 / 1024.0),
+                });
+                let _ = tx.send(PipelineEvent::Log(format!(
+                    "Cap. {:02} ({}/{}) {} ({} bytes).",
+                    unit.cap,
+                    unit.part_idx,
+                    unit.total_parts,
+                    t(lang, "completado", "completed"),
+                    clean_html.len()
+                )));
+                let _ = tx.send(PipelineEvent::Stage {
+                    title: format!("{verb_owned} ({done}/{total_units})..."),
+                    progress: frac,
+                });
+                Ok(())
+            });
+        }
+
+        // Drain JoinSet; on ANY error or cancellation, abort all remaining tasks immediately!
+        let mut first_error: Option<String> = None;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled(), if first_error.is_none() => {
+                    first_error = Some("CANCELADO".to_string());
+                    join_set.abort_all();
+                    break;
+                }
+                next = join_set.join_next() => {
+                    match next {
+                        Some(Ok(Ok(()))) => {}
+                        Some(Ok(Err(e))) => {
+                            first_error = Some(e);
+                            cancel.cancel();
+                            join_set.abort_all();
+                            break;
+                        }
+                        Some(Err(join_err)) => {
+                            if !join_err.is_cancelled() {
+                                first_error = Some(format!("Error interno en tarea: {join_err}"));
+                            }
+                            cancel.cancel();
+                            join_set.abort_all();
+                            break;
+                        }
+                        None => break,
+                    }
                 }
             }
         }
-    }
-    while join_set.join_next().await.is_some() {}
-    if let Some(err) = first_error {
-        return Err(err);
-    }
+        while join_set.join_next().await.is_some() {}
+        if let Some(err) = first_error {
+            return Err(err);
+        }
 
-    let _ = tx.send(PipelineEvent::PhaseUpdate {
-        phase: PhaseId::Translate,
-        status: PhaseStatus::Done,
-    });
-    check_cancel()?;
+        let _ = tx.send(PipelineEvent::PhaseUpdate {
+            phase: PhaseId::Translate,
+            status: PhaseStatus::Done,
+        });
+        check_cancel()?;
+    }
 
     // Stage 4: Stitch chunked chapters + wrap ONLY the chapters from this run
     let _ = tx.send(PipelineEvent::PhaseUpdate {
@@ -793,7 +950,12 @@ async fn run_pipeline_inner(
         status: PhaseStatus::Active,
     });
     let _ = tx.send(PipelineEvent::Stage {
-        title: "Ensamblando y validando capítulos...".to_string(),
+        title: t(
+            lang,
+            "Ensamblando y validando capítulos...",
+            "Assembling and validating chapters...",
+        )
+        .to_string(),
         progress: 0.87,
     });
 
@@ -836,7 +998,12 @@ async fn run_pipeline_inner(
 
     // Stage 5: Assemble master index.html with exact chapter list
     let _ = tx.send(PipelineEvent::Stage {
-        title: "Generando índice y buscador offline...".to_string(),
+        title: t(
+            lang,
+            "Generando índice y buscador offline...",
+            "Generating index and offline search...",
+        )
+        .to_string(),
         progress: 0.92,
     });
     let mut idx_args = vec![
@@ -873,7 +1040,12 @@ async fn run_pipeline_inner(
         status: PhaseStatus::Active,
     });
     let _ = tx.send(PipelineEvent::Stage {
-        title: "Empaquetando HTML autocontenido...".to_string(),
+        title: t(
+            lang,
+            "Empaquetando HTML autocontenido...",
+            "Packaging self-contained HTML...",
+        )
+        .to_string(),
         progress: 0.96,
     });
     let temp_html_path = work_dir.join("salida_unica.html");
@@ -913,7 +1085,7 @@ async fn run_pipeline_inner(
     let suggested_filename = sanitize_filename(&req.book_title);
 
     let _ = tx.send(PipelineEvent::Stage {
-        title: "HTML listo para guardar".to_string(),
+        title: t(lang, "HTML listo para guardar", "HTML ready to save").to_string(),
         progress: 1.0,
     });
 

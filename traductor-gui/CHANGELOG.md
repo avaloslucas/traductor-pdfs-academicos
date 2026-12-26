@@ -1,5 +1,15 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.6.0 — 2026-12-26
+- **Conversión PDF a HTML sin traducir (selector de modo)**:
+  - **Traducir (IA)**: traducción completa al español académico con figuras, tablas, destacados *Indispensable* y guías clínicas (comportamiento clásico).
+  - **Solo HTML (sin IA)**: nuevo conversor determinista 100 % offline e instantáneo (`_motor/scripts/convertir_directo.py`) que transforma el PDF a HTML único autocontenido en su **idioma original** con figuras recortadas en su posición, tablas, listas, encabezados, portada, índice, buscador offline y los 12 temas — sin requerir ninguna IA ni consumir cuota.
+  - **Maquetar IA (sin traducir)**: conserva el texto en el idioma original del PDF sin traducir, aprovechando la IA para reconstruir tablas complejas, marcar puntos clave y añadir actualización de guías clínicas.
+  - Caché de reanudación aislada por modo (`es`, `direct`, `fmt`) para evitar mezclar resultados al cambiar de modo sobre el mismo PDF.
+- **Interfaz bilingüe (Español / English)**:
+  - Nuevo módulo `i18n.rs` con traducción completa de toda la interfaz (barra superior, selector de modo, portada, 12 temas, motor de IA, opciones, ventana de progreso, ventana «Acerca de», diálogos nativos y título de ventana).
+  - Selector rápido `ES | EN` en la barra superior con preferencia persistida en `config.json`.
+
 ## v1.5.0 — 2026-12-26
 - **4 nuevos temas editoriales (12 temas en total)**:
   - **New York Times (`nyt`)**: estética de prensa clásica con papel blanco/crema, filetes tipográficos en tinta negra `#121212` y azul editorial `#326891`.

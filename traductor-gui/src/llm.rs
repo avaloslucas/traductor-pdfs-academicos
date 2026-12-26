@@ -799,6 +799,19 @@ Reglas irrenunciables:
 6. Elimina TODOS los marcadores internos [[PAGINA_PDF: N]], [[RANGO_PDF: ...]], [[FIGURA: ...]] y [[TABLA: ...]] del HTML final.
 7. NO inventes recomendaciones clínicas, clases ni niveles de evidencia. En la sección .actualizacion-guias usa exclusivamente datos verificados del documento de guías proporcionado."#;
 
+pub const SYSTEM_PROMPT_FORMAT_ONLY: &str = r#"You are a senior academic HTML5 typesetter.
+Output ONLY clean, valid HTML5 — no Markdown code fences (never ```html) and no commentary outside the HTML.
+Strict rules:
+1. DO NOT TRANSLATE. Keep 100% of the source text in its exact original language, preserving every paragraph, sentence, number, formula, and citation superscript verbatim. Never summarize or omit content.
+2. Highlight critical diagnostic, therapeutic, or core concepts inline with <mark class="indispensable" data-indispensable="true">...</mark>.
+3. Convert EVERY [[FIGURA: LABEL | REL_PATH | WxH]] marker and its caption into:
+   <figure class="fig-medica" id="fig-unique-id"><img src="REL_PATH" alt="Short description" loading="lazy" decoding="async"><figcaption><strong>LABEL.</strong> Original caption verbatim...</figcaption></figure>
+   Preserving REL_PATH verbatim.
+4. Convert EVERY table (marked with [[TABLA: X.Y]] or tabular blocks) into:
+   <div class="table-wrap"><table class="tabla-medica" id="tabla-X-Y"><caption><strong>Table X.Y.</strong> Original caption</caption><thead>...</thead><tbody>...</tbody></table></div>
+5. Remove ALL internal markers [[PAGINA_PDF: N]], [[RANGO_PDF: ...]], [[FIGURA: ...]], and [[TABLA: ...]] from the final HTML.
+6. NEVER invent clinical guideline recommendations, classes, or levels of evidence. In .actualizacion-guias use strictly verified facts from the provided guidelines reference."#;
+
 pub fn build_guidelines_prompt(book_title: &str, chapter_titles: &[String]) -> String {
     let toc_preview = chapter_titles
         .iter()
@@ -907,5 +920,91 @@ pub fn build_translation_prompt(
         "Libro: {book_title}\nCapítulo {cap_num}: {cap_title_en} (Parte {part_idx}/{total_parts})\n\n\
          {part_rules}{guias_block}\n\n\
          === TEXTO FUENTE EN INGLÉS (TRADUCIR 100 % SIN RESUMIR) ===\n{source_text}"
+    )
+}
+
+pub fn build_format_only_prompt(
+    book_title: &str,
+    cap_num: u32,
+    cap_title: &str,
+    part_idx: usize,
+    total_parts: usize,
+    source_text: &str,
+    guidelines_md: Option<&str>,
+    include_guidelines_section: bool,
+) -> String {
+    let cap_pad = format!("{cap_num:02}");
+    let part_rules = if total_parts == 1 {
+        format!(
+            "STRUCTURE (Complete chapter in a single part — KEEP ORIGINAL LANGUAGE VERBATIM, DO NOT TRANSLATE):\n\
+             - Wrap everything in <article class=\"articulo-medico\" id=\"cap-{cap_pad}\"> ... </article>.\n\
+             - Start with:\n\
+               <header class=\"cap-header\">\n\
+                 <div class=\"cap-kicker\">Chapter {cap_num}</div>\n\
+                 <h1>{cap_title}</h1>\n\
+                 <p class=\"cap-subtitle-en\">{book_title}</p>\n\
+               </header>\n\
+               <nav class=\"cap-esquema\"><h3>Chapter Outline</h3><ul>...links to h2...</ul></nav>\n\
+               <aside class=\"caja-indispensable\" id=\"cap-{cap_pad}-indispensable\" data-indispensable=\"true\"><h3>★ Key Takeaways</h3><ul>...high-yield takeaways in original language...</ul></aside>\n\
+             - Use <h2 id=\"cap-{cap_pad}-sec-N\"> for main sections and <h3>/<h4> for subsections.\n\
+             - DO NOT include <section class=\"referencias\"> (original references are injected automatically).\n\
+             - {guias_rule}",
+            guias_rule = if include_guidelines_section {
+                format!(
+                    "Before </article>, include <section class=\"actualizacion-guias\" id=\"cap-{cap_pad}-guias\"><h2>Current Clinical Guidelines Update</h2>...using badges <span class=\"badge-clase clase-I\">Class I</span> and <span class=\"badge-ne\">LOE A</span> ONLY when confirmed in the guidelines reference; if basic science without clinical guidelines, add a brief note with class=\"actualizacion-guias guias-nota-basica\".</section>"
+                )
+            } else {
+                "Do NOT add an external clinical guidelines block.".to_string()
+            }
+        )
+    } else if part_idx == 1 {
+        format!(
+            "STRUCTURE (Part 1 of {total_parts} — KEEP ORIGINAL LANGUAGE VERBATIM, DO NOT TRANSLATE):\n\
+             - Do NOT close with </article>, and do NOT include <section class=\"actualizacion-guias\"> or <section class=\"referencias\">.\n\
+             - Start with <header class=\"cap-header\"> (.cap-kicker: Chapter {cap_num}, <h1> {cap_title}, .cap-subtitle-en: {book_title}), <nav class=\"cap-esquema\">, and <aside class=\"caja-indispensable\" id=\"cap-{cap_pad}-indispensable\" data-indispensable=\"true\"><h3>★ Key Takeaways</h3><ul>...</ul></aside>."
+        )
+    } else if part_idx < total_parts {
+        format!(
+            "STRUCTURE (Part {part_idx} of {total_parts} — middle continuation, KEEP ORIGINAL LANGUAGE VERBATIM):\n\
+             - Do NOT include <article>, </article>, <header class=\"cap-header\">, <nav class=\"cap-esquema\">, caja-indispensable, actualizacion-guias, or references.\n\
+             - Continue directly with <h2 id=\"cap-{cap_pad}-p{part_idx}-sec-N\">, paragraphs, figures, and tables."
+        )
+    } else {
+        format!(
+            "STRUCTURE (Part {part_idx} of {total_parts} — final part, KEEP ORIGINAL LANGUAGE VERBATIM):\n\
+             - Do NOT include <article>, </article>, <header class=\"cap-header\">, <nav class=\"cap-esquema\">, caja-indispensable, or <section class=\"referencias\">.\n\
+             - {guias_rule}",
+            guias_rule = if include_guidelines_section {
+                format!(
+                    "At the end of the chunk, add <section class=\"actualizacion-guias\" id=\"cap-{cap_pad}-guias\"><h2>Current Clinical Guidelines Update</h2>...using only verified facts from the provided guidelines reference.</section>"
+                )
+            } else {
+                "Do NOT add an external clinical guidelines block.".to_string()
+            }
+        )
+    };
+
+    let max_guias_bytes = 95_000usize.saturating_sub(source_text.len()).min(10_000);
+    let guias_block = if let Some(g) = guidelines_md {
+        if max_guias_bytes > 500 {
+            let mut clipped = String::new();
+            for ch in g.chars() {
+                if clipped.len() + ch.len_utf8() > max_guias_bytes {
+                    break;
+                }
+                clipped.push(ch);
+            }
+            format!("\n\n=== CLINICAL GUIDELINES REFERENCE ===\n{clipped}\n=== END GUIDELINES ===")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    format!(
+        "Book: {book_title}\nChapter {cap_num}: {cap_title} (Part {part_idx}/{total_parts})\n\n\
+         {part_rules}{guias_block}\n\n\
+         === SOURCE TEXT (DO NOT TRANSLATE — KEEP 100% VERBATIM IN ORIGINAL LANGUAGE) ===\n{source_text}"
     )
 }
