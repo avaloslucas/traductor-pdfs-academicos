@@ -1,91 +1,91 @@
-# Traductor de PDFs Académicos — Motor HTML y GUI (v1.7.2)
+<div align="center">
+  <img src="assets/banner.svg" alt="Traductor PDF a HTML — Libros y PDFs académicos a HTML offline" width="100%" />
 
-Aplicación de escritorio en **Rust (`egui`/`eframe`)** empaquetada como `.AppImage` autocontenida (**Traductor PDF a HTML**) junto con la plantilla de carpeta y el motor Python/HTML/CSS/JS para **organizar, extraer, traducir (o convertir directamente sin IA), validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y 100% offline**.
+  <br/><br/>
 
-📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.7.2)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
+  [![Español](https://img.shields.io/badge/🇪🇸_Español-Activo-d97706?style=for-the-badge)](README.md)
+  [![English](https://img.shields.io/badge/🇬🇧_English-Read_in_English-1e293b?style=for-the-badge)](README.en.md)
+  [![Descargar Linux](https://img.shields.io/badge/📦_Descargar_.AppImage-16a34a?style=for-the-badge)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
 
-> **Nota importante:** Este repositorio contiene únicamente la aplicación GUI (`traductor-gui/`), la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
+  <br/>
+  <a href="https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest"><img src="https://img.shields.io/github/v/release/avaloslucas/traductor-pdfs-academicos?style=flat-square&color=d97706&label=release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/Modos-IA_&_Solo_HTML_sin_IA-0284c7?style=flat-square" alt="Modos" />
+  <img src="https://img.shields.io/badge/Idioma-Español_&_English-334155?style=flat-square" alt="ES/EN" />
+</div>
 
-## Novedades de la última versión (v1.7.2)
+---
 
-- **Corrección de desborde vertical y redimensionado en «Progreso» y «Acerca de»:**
-  - Eliminado el bucle de autoexpansión vertical en `progress_body_scroll` (`auto_shrink([false, true])` + reserva exacta de `64 px` para el pie de ventana) que hacía crecer la ventana de progreso fuera del borde inferior del monitor y ocultaba el tirador de redimensionado (especialmente con zoom ≥120%).
-  - Nuevo helper unificado `modal_window_bounds` que descuenta barra de título y márgenes externos (`40 × 84 px`) y aplica `.constrain_to(...)`, garantizando que ambos modales quepan íntegros dentro del monitor y se puedan redimensionar libremente en cualquier resolución o nivel de zoom (`70%–200%`).
-  - Truncado adaptativo de columnas en la tabla de capítulos para estrechar la ventana horizontalmente sin trabas. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+# Traductor PDF a HTML — Motor y App de Escritorio (v1.7.2)
 
-## Estructura de la carpeta
+**Convertí y traducí libros o PDFs largos en un único archivo `.html` cómodo de leer, con figuras recortadas, tablas, buscador instantáneo y 12 temas visuales — 100 % offline.** Incluye aplicación gráfica autocontenida para Linux (`.AppImage`) en **Español e Inglés** y 3 modos de uso: **Traducir con IA**, **Solo HTML (100 % sin IA)** y **Maquetar con IA**.
 
+> **Nota importante:** Este repositorio contiene únicamente la aplicación (`traductor-gui/`), la plantilla editorial y el motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios archivos localmente.
+
+## ✨ Novedades de la última versión (v1.7.2)
+
+- **Ventanas «Progreso» y «Acerca de» impecables en cualquier pantalla o zoom (`70%–200%`):** eliminado el desborde vertical en `progress_body_scroll` (`auto_shrink([false, true])` + reserva exacta del pie), nuevo helper unificado `modal_window_bounds` con `.constrain_to(...)` y truncado adaptativo en la tabla de capítulos para redimensionar sin trabas. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+
+## ¿Qué ofrece el HTML final que genera?
+
+- **Un único archivo `.html` 100 % offline:** incluye portada, índice navegable por capítulos, buscador rápido, figuras optimizadas (WebP) y 12 temas de lectura (*Claro clínico, NYT, ESC, AHA, HRS, Oscuro guardia, Noche OLED…*).
+- **3 modos a elección:**
+  1. **Traducir (IA):** traducción fiel al español editorial + traducción automática del título + tablas, figuras y guías clínicas.
+  2. **Solo HTML (sin IA):** conversión instantánea y 100 % offline en el idioma original, sin API keys ni cuota.
+  3. **Maquetar IA:** conserva el idioma original del PDF mientras mejora tablas, jerarquía y destacados clave.
+- **Instalación y actualización en 1 clic:** botón inteligente **Instalar / Desinstalar** y **Actualizar** desde **Acerca de**, con verificación **SHA-256**.
+
+## Cómo usarlo en 3 pasos (App Linux `.AppImage`)
+
+1. Descargá `Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage` desde **[Último Release (v1.7.2)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
+2. Dale permiso de ejecución y abrila:
+   ```bash
+   chmod +x Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage
+   ./Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage
+   ```
+3. Arrastrá tu PDF, elegí el modo (*Solo HTML*, *Traducir* o *Maquetar IA*) y el tema de lectura. Desde **Acerca de** podés integrarla al menú y mantenerla actualizada en 1 clic.
+
+<details>
+<summary><b>🛠️ Uso avanzado por consola (CLI) y estructura del repositorio</b></summary>
+
+### Estructura
 ```text
 traductor-pdfs-academicos/
-├── traductor-gui/             # Aplicación de escritorio en Rust (egui/eframe) + build_appimage.sh
-├── pdf/                       # 1. Colocá aquí tus archivos .pdf a procesar (ignorado por Git)
-├── AGENTS.md                  # Reglas de flujo para trabajar con un asistente/agente de IA
-├── requirements.txt           # Dependencias Python (PyMuPDF, Pillow, numpy)
+├── traductor-gui/   # App de escritorio en Rust (egui/eframe) + build_appimage.sh
 ├── _motor/
-│   ├── scripts/               # Pipeline de extracción, división, validación y empaquetado
-│   └── plantilla/             # Hojas de estilo (academico.css) y visor/buscador (app.js)
-├── libros/                    # Espacio temporal de trabajo por libro (ignorado por Git)
-└── biblioteca/                # Destino de los HTML únicos finales (ignorado por Git)
+│   ├── scripts/     # Pipeline Python (extracción, división, validación y empaquetado WebP)
+│   └── plantilla/   # academico.css y app.js
+├── AGENTS.md        # Flujo guiado para asistentes de IA
+├── requirements.txt # Dependencias Python (PyMuPDF, Pillow, numpy)
+├── pdf/             # Carpeta local para tus PDFs (ignorada por Git)
+├── libros/          # Trabajo temporal por libro (ignorado por Git)
+└── biblioteca/      # HTML finales autocontenidos (ignorado por Git)
 ```
 
-## Requisitos e instalación
-
-Requiere **Python 3.10+**:
-
+### Flujo CLI (Python 3.10+)
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-```
 
-## Cómo utilizar esta carpeta para traducir PDFs
-
-### Flujo asistido con un agente de IA (recomendado)
-1. Cloná este repositorio y abrí la carpeta en tu editor o CLI con agente de IA (que lee `AGENTS.md`).
-2. Colocá el o los archivos `.pdf` dentro de la carpeta `pdf/`.
-3. Escribí **`traducir`** en tu asistente para ejecutar el flujo completo definido en `AGENTS.md`.
-4. Al finalizar, encontrarás el libro traducido en un solo archivo autocontenido dentro de `biblioteca/`.
-
-### Flujo manual paso a paso (CLI)
-
-```bash
-# 1. Crear la estructura aislada de un nuevo libro en libros/<slug>/
-python _motor/scripts/nuevo_libro.py mi-libro-2026 \
-  --titulo "Título en Español" \
-  --titulo-archivo "Título Final del Libro" \
-  --subtitulo "Autores · Editorial · Edición"
-
-# 2. Colocar el PDF en libros/mi-libro-2026/original/ y extraer texto + figuras (≥220 DPI)
+python _motor/scripts/nuevo_libro.py mi-libro-2026 --titulo "Título en Español" --titulo-archivo "Título Final" --subtitulo "Autores · Editorial"
 python _motor/scripts/extraer_libro.py --libro mi-libro-2026
-
-# 3. Dividir capítulos extensos en fragmentos manejables para traducir
 python _motor/scripts/dividir_fuente.py --libro mi-libro-2026
-
-# 4. (Traducir cada capítulo/fragmento a HTML semántico en work/cap_XX/)
-
-# 5. Unir fragmentos traducidos, envolver capítulos y validar integridad (figuras, tablas y texto)
-python _motor/scripts/unir_partes.py --libro mi-libro-2026 <nums_de_capitulos>
+# (Traducir cada capítulo en work/cap_XX/)
+python _motor/scripts/unir_partes.py --libro mi-libro-2026 <caps>
 python _motor/scripts/envolver_capitulo.py --libro mi-libro-2026 all
 python _motor/scripts/validar_html.py --libro mi-libro-2026
-
-# 6. Ensamblar índice + buscador offline y empaquetar en un único archivo HTML (WebP híbrido)
 python _motor/scripts/ensamblar_indice.py --libro mi-libro-2026
 python _motor/scripts/empaquetar_unico.py --webp --quality 90 --hybrid \
   --src "libros/mi-libro-2026/salida_html/index.html" \
-  --out "biblioteca/Título Final del Libro.html"
+  --out "biblioteca/Título Final.html"
 ```
 
-## Qué ofrece el HTML final empaquetado
+</details>
 
-- **Un solo archivo `.html` 100% offline** con CSS, JS, buscador precompilado e imágenes optimizadas (WebP híbrido) embebidas.
-- Navegación lateral multinivel por capítulos y secciones.
-- Cajas editoriales destacadas, soporte para tablas, figuras de alta resolución y referencias bibliográficas originales.
+## ❤️ Apoyar el proyecto
 
-## Apoyar el proyecto
+Si esta herramienta te ahorra tiempo en tus estudios o traducciones, podés apoyar su desarrollo con una contribución voluntaria:
 
-Si este flujo de trabajo te resultó útil para tus estudios o traducciones, podés apoyar su desarrollo con una contribución voluntaria:
-
-[![Contribuir con PayPal](https://img.shields.io/badge/Contribuir-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/lavalos84)
+[![Contribuir con PayPal](https://img.shields.io/badge/Contribuir_con_PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/lavalos84)
 
 ## Licencia
 
