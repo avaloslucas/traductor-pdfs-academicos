@@ -1,5 +1,10 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.7.4 — 2026-12-27
+- **Recordatorio automático de última posición de lectura en los HTML generados**:
+  - `_motor/plantilla/app.js` guarda automáticamente por libro (`localStorage`, clave `<bookSlug>_reading_pos_v1`) el capítulo, bloque/párrafo exacto y posición relativa al desplazarse (con debounce de 450 ms, `visibilitychange`, `pagehide` y `beforeunload`).
+  - Al volver a abrir el archivo `.html`, restaura automáticamente el punto exacto de lectura (respetando anclas explícitas `#cap-XX` y sin interferir si el usuario empieza a hacer scroll manual) y muestra un aviso discreto flotante (**«Continuando en Cap. X · YY% · Ir al inicio»**), adaptado a los 12 temas editoriales y oculto al imprimir.
+
 ## v1.7.3 — 2026-12-27
 - **Actualización totalmente automática con reinicio integrado**:
   - Al pulsar **Actualizar**, si hay una nueva versión en GitHub Releases (o ya existe una versión instalada más reciente que la ventana abierta), se descarga, verifica integridad ELF + SHA-256, instala la nueva `.AppImage` en `~/AppImages/` y el menú del sistema, elimina por completo cualquier versión `.AppImage`, icono o lanzador `.desktop` previo, y **reinicia automáticamente** la aplicación en la nueva versión mediante una sesión desacoplada (`setsid`) con entorno limpio.

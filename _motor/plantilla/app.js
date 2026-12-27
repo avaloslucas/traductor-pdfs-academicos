@@ -27,6 +27,11 @@
       localStorage.setItem(key, value);
     } catch (_) {}
   }
+  function safeRemoveStorage(key) {
+    try {
+      localStorage.removeItem(key);
+    } catch (_) {}
+  }
 
   // ---------- Theme Switcher (12 temas editoriales + selector desplegable) ----------
   const bookSlug = (body && body.dataset && body.dataset.bookSlug) ? body.dataset.bookSlug.replace(/[^a-z0-9_-]/gi, "_") : "zipes";
@@ -253,6 +258,238 @@
     }, 260);
   }
 
+  // ---------- Persistent Reading Location (localStorage per book) ----------
+  const POS_KEY = bookSlug + "_reading_pos_v1";
+  let initialRestoreDone = false;
+  let savePosTimer = null;
+  let resumeToastEl = null;
+  let resumeToastTimer = null;
+  let restoreCancelledByUser = false;
+
+  function computeScrollPct() {
+    const h = document.documentElement.scrollHeight - window.innerHeight;
+    if (h <= 0) return 0;
+    return Math.min(100, Math.max(0, (window.scrollY / h) * 100));
+  }
+
+  function persistReadingPos() {
+    if (!initialRestoreDone || isRestoringAnchor || body.classList.contains("lightbox-open")) return;
+    if (window.scrollY < 48) {
+      safeRemoveStorage(POS_KEY);
+      return;
+    }
+    captureReadingAnchor();
+    const payload = {
+      y: Math.round(window.scrollY),
+      pct: Math.round(computeScrollPct() * 10) / 10,
+      ts: Date.now(),
+    };
+    const el = readingAnchor && !readingAnchor.atTop ? readingAnchor.el : null;
+    if (el && document.body.contains(el)) {
+      const art = el.closest("article.articulo-medico");
+      if (art && art.id) {
+        payload.capId = art.id;
+        const cnum = parseInt(art.id.replace("cap-", ""), 10);
+        const h1 = art.querySelector("h1")?.textContent.trim() || "";
+        payload.capLabel = cnum > 0 ? ("Cap. " + cnum) : (h1.slice(0, 32) || "Lectura");
+        const blocks = art.querySelectorAll(ANCHOR_SELECTOR);
+        for (let i = 0; i < blocks.length; i++) {
+          if (blocks[i] === el) { payload.blockIdx = i; break; }
+        }
+      } else if (mainShellEl) {
+        const blocks = mainShellEl.querySelectorAll(ANCHOR_SELECTOR);
+        for (let i = 0; i < blocks.length; i++) {
+          if (blocks[i] === el) { payload.blockIdx = i; break; }
+        }
+      }
+      if (el.id) payload.elId = el.id;
+      payload.mode = readingAnchor.mode;
+      payload.lineY = readingAnchor.lineY;
+      if (readingAnchor.mode === "ratio") payload.ratio = Math.round(readingAnchor.ratio * 1000) / 1000;
+      else payload.offset = Math.round(readingAnchor.offset);
+    }
+    safeSetStorage(POS_KEY, JSON.stringify(payload));
+  }
+
+  function scheduleSaveReadingPos() {
+    if (!initialRestoreDone || isRestoringAnchor) return;
+    clearTimeout(savePosTimer);
+    savePosTimer = setTimeout(persistReadingPos, 450);
+  }
+
+  function hideResumeToast() {
+    clearTimeout(resumeToastTimer);
+    if (resumeToastEl) {
+      resumeToastEl.classList.remove("open");
+    }
+  }
+
+  function showResumeToast(saved) {
+    if (!resumeToastEl) {
+      resumeToastEl = document.createElement("div");
+      resumeToastEl.className = "resume-toast";
+      resumeToastEl.setAttribute("role", "status");
+      resumeToastEl.setAttribute("aria-live", "polite");
+      body.appendChild(resumeToastEl);
+      resumeToastEl.addEventListener("mouseenter", () => clearTimeout(resumeToastTimer));
+      resumeToastEl.addEventListener("mouseleave", () => {
+        clearTimeout(resumeToastTimer);
+        resumeToastTimer = setTimeout(hideResumeToast, 3500);
+      });
+    }
+    const locParts = [];
+    if (saved.capLabel) locParts.push(saved.capLabel);
+    if (typeof saved.pct === "number" && saved.pct >= 1) locParts.push(Math.round(saved.pct) + "%");
+    const label = locParts.length > 0
+      ? ("Continuando en " + locParts.join(" · "))
+      : "Continuando desde tu última lectura";
+
+    resumeToastEl.innerHTML =
+      '<span class="resume-toast-dot" aria-hidden="true"></span>' +
+      '<span class="resume-toast-text">' + escapeHtml(label) + '</span>' +
+      '<button type="button" class="resume-toast-action" id="resume-go-top">Ir al inicio</button>' +
+      '<button type="button" class="resume-toast-close" id="resume-close" aria-label="Cerrar aviso">×</button>';
+
+    const goTopBtn = resumeToastEl.querySelector("#resume-go-top");
+    const closeBtn = resumeToastEl.querySelector("#resume-close");
+    if (goTopBtn) {
+      goTopBtn.addEventListener("click", () => {
+        restoreCancelledByUser = true;
+        hideResumeToast();
+        safeRemoveStorage(POS_KEY);
+        readingAnchor = { atTop: true };
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
+    }
+    if (closeBtn) closeBtn.addEventListener("click", hideResumeToast);
+
+    window.requestAnimationFrame(() => resumeToastEl && resumeToastEl.classList.add("open"));
+    clearTimeout(resumeToastTimer);
+    resumeToastTimer = setTimeout(hideResumeToast, 7000);
+  }
+
+  function resolveSavedElement(saved) {
+    if (saved.elId) {
+      const byId = document.getElementById(saved.elId);
+      if (byId) return byId;
+    }
+    if (saved.capId && Number.isInteger(saved.blockIdx) && saved.blockIdx >= 0) {
+      const art = document.getElementById(saved.capId);
+      if (art) {
+        const blocks = art.querySelectorAll(ANCHOR_SELECTOR);
+        if (saved.blockIdx < blocks.length) return blocks[saved.blockIdx];
+        return art;
+      }
+    }
+    if (saved.capId) {
+      const art = document.getElementById(saved.capId);
+      if (art) return art;
+    }
+    if (mainShellEl && Number.isInteger(saved.blockIdx) && saved.blockIdx >= 0) {
+      const blocks = mainShellEl.querySelectorAll(ANCHOR_SELECTOR);
+      if (saved.blockIdx < blocks.length) return blocks[saved.blockIdx];
+    }
+    return null;
+  }
+
+  function applySavedReadingPos(saved) {
+    if (restoreCancelledByUser) return false;
+    const el = resolveSavedElement(saved);
+    const lineY = typeof saved.lineY === "number" ? saved.lineY : 92;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      let targetTop;
+      if (saved.mode === "ratio" && typeof saved.ratio === "number") {
+        targetTop = window.scrollY + rect.top - lineY + Math.min(1, Math.max(0, saved.ratio)) * rect.height;
+      } else if (saved.mode === "offset" && typeof saved.offset === "number") {
+        targetTop = window.scrollY + rect.top - lineY - saved.offset;
+      } else {
+        targetTop = window.scrollY + rect.top - lineY;
+      }
+      window.scrollTo({ top: Math.max(0, targetTop), behavior: "instant" });
+      readingAnchor = saved.mode === "ratio" && typeof saved.ratio === "number"
+        ? { el, ratio: Math.min(1, Math.max(0, saved.ratio)), lineY, mode: "ratio" }
+        : { el, offset: typeof saved.offset === "number" ? saved.offset : 0, lineY, mode: "offset" };
+      return true;
+    }
+    const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    if (typeof saved.pct === "number" && saved.pct > 0 && maxScroll > 0) {
+      window.scrollTo({ top: Math.round((saved.pct / 100) * maxScroll), behavior: "instant" });
+      return true;
+    }
+    if (typeof saved.y === "number" && saved.y >= 48) {
+      window.scrollTo({ top: Math.min(saved.y, maxScroll || saved.y), behavior: "instant" });
+      return true;
+    }
+    return false;
+  }
+
+  function restoreSavedReadingPos() {
+    // Respect explicit URL hash navigation (#cap-05, etc.)
+    if (window.location.hash && window.location.hash.length > 1) {
+      initialRestoreDone = true;
+      return;
+    }
+    const raw = safeGetStorage(POS_KEY);
+    if (!raw) {
+      initialRestoreDone = true;
+      return;
+    }
+    let saved = null;
+    try {
+      saved = JSON.parse(raw);
+    } catch (_) {
+      initialRestoreDone = true;
+      return;
+    }
+    if (!saved || typeof saved !== "object" || ((saved.y || 0) < 48 && !saved.capId && !saved.elId)) {
+      initialRestoreDone = true;
+      return;
+    }
+
+    if ("scrollRestoration" in window.history) {
+      try { window.history.scrollRestoration = "manual"; } catch (_) {}
+    }
+
+    const cancelOnUserInput = () => {
+      restoreCancelledByUser = true;
+      isRestoringAnchor = false;
+      initialRestoreDone = true;
+    };
+    window.addEventListener("wheel", cancelOnUserInput, { once: true, passive: true });
+    window.addEventListener("touchstart", cancelOnUserInput, { once: true, passive: true });
+    window.addEventListener("pointerdown", cancelOnUserInput, { once: true, passive: true });
+    window.addEventListener("keydown", cancelOnUserInput, { once: true, passive: true });
+    window.addEventListener("hashchange", cancelOnUserInput, { once: true });
+
+    isRestoringAnchor = true;
+    const restored = applySavedReadingPos(saved);
+    if (restored) {
+      showResumeToast(saved);
+      window.requestAnimationFrame(() => {
+        if (!restoreCancelledByUser) applySavedReadingPos(saved);
+        onScrollFrame();
+      });
+      setTimeout(() => {
+        if (!restoreCancelledByUser) applySavedReadingPos(saved);
+        isRestoringAnchor = false;
+        initialRestoreDone = true;
+        captureReadingAnchor();
+        onScrollFrame();
+      }, 180);
+      window.addEventListener("load", () => {
+        if (!restoreCancelledByUser) {
+          applySavedReadingPos(saved);
+          captureReadingAnchor();
+          onScrollFrame();
+        }
+      }, { once: true });
+    } else {
+      isRestoringAnchor = false;
+      initialRestoreDone = true;
+    }
+  }
+
   window.addEventListener("resize", () => {
     syncSidebarAria();
     const curW = window.innerWidth;
@@ -263,7 +500,11 @@
       scheduleAnchorRestore();
     }
   });
-  window.addEventListener("beforeunload", captureReadingAnchor);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") persistReadingPos();
+  });
+  window.addEventListener("pagehide", persistReadingPos);
+  window.addEventListener("beforeunload", persistReadingPos);
   captureReadingAnchor();
 
   // ---------- Collapsible Accordion inside Sidebar ----------
@@ -349,11 +590,13 @@
   function onScrollFrame() {
     scrollTick = false;
     const y = window.scrollY;
-    const h = document.documentElement.scrollHeight - window.innerHeight;
-    const pct = h > 0 ? Math.min(100, Math.max(0, (y / h) * 100)) : 0;
+    const pct = computeScrollPct();
     if (progressBar) progressBar.style.width = pct.toFixed(1) + "%";
     if (btnTop) btnTop.classList.toggle("visible", y > 420);
-    if (!isRestoringAnchor) captureReadingAnchor();
+    if (!isRestoringAnchor) {
+      captureReadingAnchor();
+      scheduleSaveReadingPos();
+    }
 
     if (articles.length > 0) {
       let curArt = null;
@@ -398,7 +641,12 @@
   }
   window.addEventListener("scroll", requestScrollFrame, { passive: true });
   if (btnTop) {
-    btnTop.addEventListener("click", () => window.scrollTo({ top: 0 }));
+    btnTop.addEventListener("click", () => {
+      restoreCancelledByUser = true;
+      hideResumeToast();
+      safeRemoveStorage(POS_KEY);
+      window.scrollTo({ top: 0 });
+    });
   }
 
   tocLinks.forEach((a) => {
@@ -1389,6 +1637,7 @@
       closeLightbox();
       hideHlToolbar();
       hideTooltip();
+      hideResumeToast();
       marksModal?.classList.remove("open");
       themePicker?.classList.remove("open");
       btnTheme?.setAttribute("aria-expanded", "false");
@@ -1398,5 +1647,6 @@
     }
   });
 
+  restoreSavedReadingPos();
   onScrollFrame();
 })();

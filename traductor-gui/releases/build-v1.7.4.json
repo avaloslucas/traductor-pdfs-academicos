@@ -1,0 +1,13 @@
+{
+  "name": "Traductor PDF a HTML",
+  "version": "1.7.4",
+  "arch": "x86_64",
+  "filename": "Traductor_PDF_a_HTML-v1.7.4-x86_64.AppImage",
+  "sha256": "c0dc09ae844bddb37b83779b04da9c40c9d55f2c40685045dfe2085651395ad0",
+  "size_bytes": 142334456,
+  "size_mb": 135.7,
+  "built_at_utc": "2026-12-27T06:36:33Z",
+  "git_commit": "d6a1c8b",
+  "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11) (built from a source tarball)",
+  "embedded_python": "Python 3.12.9, PyMuPDF 2.3, Pillow 13.0.0, numpy 2.5.5"
+}

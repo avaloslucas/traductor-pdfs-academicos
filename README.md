@@ -15,16 +15,17 @@
 
 ---
 
-# Traductor PDF a HTML — Motor y App de Escritorio (v1.7.3)
+# Traductor PDF a HTML — Motor y App de Escritorio (v1.7.4)
 
 **Convertí y traducí libros o PDFs largos en un único archivo `.html` cómodo de leer, con figuras recortadas, tablas, buscador instantáneo y 12 temas visuales — 100 % offline.** Incluye aplicación gráfica autocontenida para Linux (`.AppImage`) en **Español e Inglés** y 3 modos de uso: **Traducir con IA**, **Solo HTML (100 % sin IA)** y **Maquetar con IA**.
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación (`traductor-gui/`), la plantilla editorial y el motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios archivos localmente.
 
-## ✨ Novedades de la última versión (v1.7.3)
+## ✨ Novedades de la última versión (v1.7.4)
 
-- **Actualización totalmente automática con reinicio integrado:** al pulsar **Actualizar**, descarga y verifica ELF + **SHA-256**, instala la nueva `.AppImage` en `~/AppImages/` y en el menú, elimina cualquier versión `.AppImage`, icono o lanzador `.desktop` anterior y **reinicia automáticamente** la app en la nueva versión mediante una sesión desacoplada (`setsid`).
-- **Limpieza reforzada y protección en traducciones activas:** limpieza insensible a mayúsculas/guiones en `appimage-setup` + verificación defensiva en `updater.rs`, y bloqueo de **Actualizar / Desinstalar** mientras hay una traducción en curso. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Recordatorio automático de última posición de lectura en los HTML generados:**
+  - `_motor/plantilla/app.js` guarda automáticamente por libro (`localStorage`, clave `<bookSlug>_reading_pos_v1`) el capítulo, bloque/párrafo exacto y progreso al desplazarse (con *debounce* de 450 ms y guardado en `visibilitychange`, `pagehide` y `beforeunload`).
+  - Al reabrir el `.html`, retoma automáticamente el punto exacto de lectura (respetando anclas explícitas `#cap-XX` y sin interferir con el scroll manual) mostrando un aviso discreto flotante (**«Continuando en Cap. X · YY% · Ir al inicio»**) adaptado a los 12 temas editoriales y oculto al imprimir. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## ¿Qué ofrece el HTML final que genera?
 
@@ -37,11 +38,11 @@
 
 ## Cómo usarlo en 3 pasos (App Linux `.AppImage`)
 
-1. Descargá `Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage` desde **[Último Release (v1.7.3)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
+1. Descargá `Traductor_PDF_a_HTML-v1.7.4-x86_64.AppImage` desde **[Último Release (v1.7.4)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
 2. Dale permiso de ejecución y abrila:
    ```bash
-   chmod +x Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage
-   ./Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage
+   chmod +x Traductor_PDF_a_HTML-v1.7.4-x86_64.AppImage
+   ./Traductor_PDF_a_HTML-v1.7.4-x86_64.AppImage
    ```
 3. Arrastrá tu PDF, elegí el modo (*Solo HTML*, *Traducir* o *Maquetar IA*) y el tema de lectura. Desde **Acerca de** podés integrarla al menú y mantenerla actualizada en 1 clic.
 

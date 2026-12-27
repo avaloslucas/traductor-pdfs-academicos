@@ -15,16 +15,17 @@
 
 ---
 
-# PDF to HTML Translator — Desktop App & Engine (v1.7.3)
+# PDF to HTML Translator — Desktop App & Engine (v1.7.4)
 
 **Turn long textbooks and academic PDFs into a single clean `.html` reader with cropped figures, structured tables, instant search, and 12 editorial themes — 100% offline.** Ships as a self-contained Linux `.AppImage` (bilingual **English & Spanish**) with 3 modes: **AI Translate**, **HTML Only (100% No-AI)**, and **AI Layout**.
 
 > **Important note:** This repository contains only the desktop GUI (`traductor-gui/`), editorial templates, and processing engine (`_motor/`). **No copyrighted books or PDFs are included.** Users process their own documents locally.
 
-## ✨ What's New in v1.7.3
+## ✨ What's New in v1.7.4
 
-- **Fully automatic 1-click update with seamless restart:** clicking **Update** downloads and verifies ELF + **SHA-256**, installs the new `.AppImage` into `~/AppImages/` and the desktop menu, cleanly removes any older `.AppImage`, icon, or `.desktop` launcher, and **automatically restarts** the app into the new version via a detached `setsid` session.
-- **Hardened cleanup & active-job protection:** case/separator-insensitive old-version cleanup in `appimage-setup`, defensive removal checks in `updater.rs`, and **Update / Uninstall** disabled while a translation is running. Full history in [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Automatic reading-position resume in generated HTML books:**
+  - `_motor/plantilla/app.js` automatically saves the exact chapter, paragraph/block, and reading progress per book in `localStorage` (`<bookSlug>_reading_pos_v1`, with 450 ms debounce plus `visibilitychange`, `pagehide`, and `beforeunload` hooks).
+  - Reopening the `.html` automatically restores your exact spot (respecting explicit `#cap-XX` hash links and manual scrolling) with a subtle themed toast (**"Continuando en Cap. X · YY% · Ir al inicio"**), styled for all 12 reading themes and hidden when printing. Full history in [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## What You Get in the Final HTML Reader
 
@@ -37,11 +38,11 @@
 
 ## Quick Start (Linux `.AppImage`)
 
-1. Download `Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage` from **[Latest Release (v1.7.3)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
+1. Download `Traductor_PDF_a_HTML-v1.7.4-x86_64.AppImage` from **[Latest Release (v1.7.4)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
 2. Make it executable and launch it:
    ```bash
-   chmod +x Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage
-   ./Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage
+   chmod +x Traductor_PDF_a_HTML-v1.7.4-x86_64.AppImage
+   ./Traductor_PDF_a_HTML-v1.7.4-x86_64.AppImage
    ```
 3. Drag in your PDF, pick a mode (*HTML Only*, *Translate*, or *AI Layout*) and a reading theme. Open **About** to install it to your desktop menu and check for updates in 1 click.
 
