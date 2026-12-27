@@ -869,35 +869,33 @@ impl TraductorApp {
         let mut trigger_save = false;
         let mut trigger_cancel = false;
 
-        let screen = ctx.screen_rect();
-        let max_w = (screen.width() - 32.0).max(340.0);
-        let max_h = (screen.height() - 32.0).max(280.0);
-        let def_w = 640.0_f32.min(max_w);
-        let def_h = 470.0_f32.min(max_h);
-        let min_w = 400.0_f32.min(max_w);
-        let min_h = 280.0_f32.min(max_h);
-        let def_pos = egui::pos2(
-            (screen.center().x - def_w * 0.5).max(screen.left() + 16.0),
-            (screen.center().y - def_h * 0.5).max(screen.top() + 16.0),
+        let bounds = modal_window_bounds(
+            ctx.screen_rect(),
+            Vec2::new(600.0, 390.0),
+            Vec2::new(360.0, 220.0),
         );
 
         egui::Window::new(t(lang, "Progreso", "Progress"))
-            .id(egui::Id::new("progress_modal_win_v2"))
+            .id(egui::Id::new("progress_modal_win_v3"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .constrain(true)
-            .default_pos(def_pos)
-            .default_size(Vec2::new(def_w, def_h))
-            .min_size(Vec2::new(min_w, min_h))
-            .max_size(Vec2::new(max_w, max_h))
+            .constrain_to(bounds.constrain_rect)
+            .default_pos(bounds.default_pos)
+            .default_size(bounds.default_size)
+            .min_size(bounds.min_size)
+            .max_size(bounds.max_size)
             .show(ctx, |ui| {
-                let body_max_h = (ui.available_height() - 44.0).max(120.0);
+                // Reserve strict headroom for the bottom separator + action buttons (~56 px)
+                // so the scroll body can never push the footer off-screen or fight resizing.
+                const FOOTER_RESERVE: f32 = 64.0;
+                let max_body_h = (bounds.max_size.y - FOOTER_RESERVE).max(96.0);
+                let body_max_h = (ui.available_height() - FOOTER_RESERVE).clamp(96.0, max_body_h);
 
                 egui::ScrollArea::vertical()
                     .id_salt("progress_body_scroll")
                     .max_height(body_max_h)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         // Header: Title + Elapsed + ETA
                         ui.horizontal(|ui| {
@@ -1206,7 +1204,12 @@ impl TraductorApp {
                             }
                         };
 
-                        let units_max_h = (body_max_h * 0.42).clamp(110.0, 260.0);
+                        let units_max_h = (body_max_h * 0.45).clamp(80.0, 260.0);
+                        let avail_w = ui.available_width();
+                        let title_chars = (((avail_w - 230.0).max(80.0)) / 7.2) as usize;
+                        let title_chars = title_chars.clamp(12, 38);
+                        let detail_chars = (((avail_w - 310.0).max(56.0)) / 7.2) as usize;
+                        let detail_chars = detail_chars.clamp(8, 24);
                         egui::Frame::NONE
                             .fill(ui_kit::BG_INPUT)
                             .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
@@ -1231,8 +1234,9 @@ impl TraductorApp {
                                         } else {
                                             egui::Grid::new("units_table")
                                                 .num_columns(4)
+                                                .min_col_width(24.0)
                                                 .striped(true)
-                                                .spacing([10.0, 5.0])
+                                                .spacing([8.0, 5.0])
                                                 .show(ui, |ui| {
                                                     for u in &self.unit_progress {
                                                         let cap_lbl = if u.total_parts > 1 {
@@ -1249,8 +1253,11 @@ impl TraductorApp {
                                                                 .small()
                                                                 .color(ui_kit::TEXT_MUTED),
                                                         );
-                                                        let short_t: String =
-                                                            u.title_en.chars().take(34).collect();
+                                                        let short_t: String = u
+                                                            .title_en
+                                                            .chars()
+                                                            .take(title_chars)
+                                                            .collect();
                                                         ui.label(RichText::new(short_t).small())
                                                             .on_hover_text(&u.title_en);
                                                         ui.horizontal(|ui| match u.status {
@@ -1309,8 +1316,11 @@ impl TraductorApp {
                                                                 );
                                                             }
                                                         });
-                                                        let short_d: String =
-                                                            u.detail.chars().take(24).collect();
+                                                        let short_d: String = u
+                                                            .detail
+                                                            .chars()
+                                                            .take(detail_chars)
+                                                            .collect();
                                                         ui.label(
                                                             RichText::new(short_d)
                                                                 .small()
@@ -1393,9 +1403,9 @@ impl TraductorApp {
                         });
                     });
 
-                ui.add_space(6.0);
-                ui.separator();
                 ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
 
                 // Window footer (always visible at bottom while resizing)
                 ui.horizontal(|ui| {
@@ -1471,26 +1481,23 @@ impl TraductorApp {
         let mut trigger_uninstall = false;
         let mut trigger_update = false;
 
-        let screen = ctx.screen_rect();
-        let max_w = (screen.width() - 32.0).max(320.0);
-        let max_h = (screen.height() - 32.0).max(260.0);
-        let def_w = 470.0_f32.min(max_w);
-        let def_pos = egui::pos2(
-            (screen.center().x - def_w * 0.5).max(screen.left() + 16.0),
-            (screen.center().y - 190.0_f32.min(max_h * 0.45)).max(screen.top() + 16.0),
+        let bounds = modal_window_bounds(
+            ctx.screen_rect(),
+            Vec2::new(470.0, 390.0),
+            Vec2::new(320.0, 220.0),
         );
 
         egui::Window::new(t(lang, "Acerca de", "About"))
-            .id(egui::Id::new("about_modal_win_v2"))
+            .id(egui::Id::new("about_modal_win_v3"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .constrain(true)
+            .constrain_to(bounds.constrain_rect)
             .vscroll(true)
-            .default_pos(def_pos)
-            .default_width(def_w)
-            .min_width(320.0_f32.min(max_w))
-            .max_size(Vec2::new(max_w, max_h))
+            .default_pos(bounds.default_pos)
+            .default_size(bounds.default_size)
+            .min_size(bounds.min_size)
+            .max_size(bounds.max_size)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -3596,6 +3603,54 @@ impl eframe::App for TraductorApp {
     }
 }
 
+struct ModalBounds {
+    constrain_rect: egui::Rect,
+    default_pos: egui::Pos2,
+    default_size: Vec2,
+    min_size: Vec2,
+    max_size: Vec2,
+}
+
+/// Computes responsive inner content bounds for a resizable `egui::Window` so
+/// its outer frame (title bar, margins, and resize handle) always remains
+/// strictly inside `screen` at any resolution or UI zoom factor.
+fn modal_window_bounds(screen: egui::Rect, preferred: Vec2, min_preferred: Vec2) -> ModalBounds {
+    let pad_x = (screen.width() * 0.025).clamp(8.0, 16.0);
+    let pad_y = (screen.height() * 0.025).clamp(8.0, 16.0);
+    let constrain_rect = egui::Rect::from_min_max(
+        egui::pos2(screen.left() + pad_x, screen.top() + pad_y),
+        egui::pos2(
+            (screen.right() - pad_x).max(screen.left() + 260.0),
+            (screen.bottom() - pad_y).max(screen.top() + 200.0),
+        ),
+    );
+
+    // Reserve outer window chrome: window_margin (16*2) + stroke (2) horizontally,
+    // plus title bar + separator (~42 px) vertically.
+    const CHROME_W: f32 = 40.0;
+    const CHROME_H: f32 = 84.0;
+
+    let max_w = (constrain_rect.width() - CHROME_W).max(240.0);
+    let max_h = (constrain_rect.height() - CHROME_H).max(160.0);
+    let def_w = preferred.x.min(max_w);
+    let def_h = preferred.y.min(max_h);
+    let min_w = min_preferred.x.min(max_w);
+    let min_h = min_preferred.y.min(max_h);
+
+    let est_outer_w = def_w + CHROME_W;
+    let est_outer_h = def_h + CHROME_H;
+    let pos_x = (constrain_rect.center().x - est_outer_w * 0.5).max(constrain_rect.left());
+    let pos_y = (constrain_rect.center().y - est_outer_h * 0.5).max(constrain_rect.top());
+
+    ModalBounds {
+        constrain_rect,
+        default_pos: egui::pos2(pos_x, pos_y),
+        default_size: Vec2::new(def_w, def_h),
+        min_size: Vec2::new(min_w, min_h),
+        max_size: Vec2::new(max_w, max_h),
+    }
+}
+
 fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
     let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
@@ -3683,4 +3738,111 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(TraductorApp::new(cc, initial_pdf)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modal_bounds_stay_inside_viewport_at_high_zoom() {
+        // Typical 1060x695 window at 120%..150% zoom (effective logical screen ~883x579 and ~706x463)
+        for (w, h) in [(1060.0, 695.0), (883.0, 579.0), (706.0, 463.0), (600.0, 380.0)] {
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(w, h));
+            let b = modal_window_bounds(screen, Vec2::new(600.0, 390.0), Vec2::new(360.0, 220.0));
+            assert!(b.constrain_rect.left() >= 8.0);
+            assert!(b.constrain_rect.top() >= 8.0);
+            assert!(b.constrain_rect.right() <= w - 8.0);
+            assert!(b.constrain_rect.bottom() <= h - 8.0);
+            // Outer window (content + chrome) must never exceed constrain_rect
+            assert!(b.max_size.x + 40.0 <= b.constrain_rect.width() + 0.5);
+            assert!(b.max_size.y + 84.0 <= b.constrain_rect.height() + 0.5);
+            assert!(b.default_size.x <= b.max_size.x && b.default_size.y <= b.max_size.y);
+            assert!(b.min_size.x <= b.default_size.x && b.min_size.y <= b.default_size.y);
+            assert!(b.default_pos.x >= b.constrain_rect.left());
+            assert!(b.default_pos.y >= b.constrain_rect.top());
+        }
+    }
+
+    #[test]
+    fn progress_window_fits_viewport_and_does_not_ratchet_in_egui() {
+        for (w, h) in [(1060.0, 695.0), (883.0, 579.0), (706.0, 463.0), (530.0, 347.0)] {
+            for row_count in [0usize, 30usize] {
+                let ctx = egui::Context::default();
+                ui_kit::apply_modern_theme(&ctx);
+                let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(w, h));
+                let mut prev_h = 0.0_f32;
+
+                for frame in 0..8 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let mut win_rect = egui::Rect::NOTHING;
+                    let _ = ctx.run(raw, |ctx| {
+                        let bounds = modal_window_bounds(
+                            ctx.screen_rect(),
+                            Vec2::new(600.0, 390.0),
+                            Vec2::new(360.0, 220.0),
+                        );
+                        let resp = egui::Window::new("Progreso")
+                            .id(egui::Id::new("test_progress_modal"))
+                            .collapsible(false)
+                            .resizable(true)
+                            .constrain_to(bounds.constrain_rect)
+                            .default_pos(bounds.default_pos)
+                            .default_size(bounds.default_size)
+                            .min_size(bounds.min_size)
+                            .max_size(bounds.max_size)
+                            .show(ctx, |ui| {
+                                const FOOTER_RESERVE: f32 = 64.0;
+                                let max_body_h = (bounds.max_size.y - FOOTER_RESERVE).max(96.0);
+                                let body_max_h = (ui.available_height() - FOOTER_RESERVE)
+                                    .clamp(96.0, max_body_h);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("test_body_scroll")
+                                    .max_height(body_max_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.label("Josephson's Clinical Cardiac Electrophysiology");
+                                        for i in 0..row_count {
+                                            ui.label(format!("Capítulo {:02} — Contenido", i + 1));
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    let _ = ui_kit::danger_button(ui, true, "Cancelar");
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let _ = ui_kit::ghost_button(ui, true, "Ocultar");
+                                        },
+                                    );
+                                });
+                            })
+                            .unwrap();
+                        win_rect = resp.response.rect;
+                    });
+
+                    assert!(
+                        win_rect.left() >= screen.left() - 0.5
+                            && win_rect.top() >= screen.top() - 0.5
+                            && win_rect.right() <= screen.right() + 0.5
+                            && win_rect.bottom() <= screen.bottom() + 0.5,
+                        "Window overflowed viewport {w}x{h} (rows={row_count}, frame={frame}): {win_rect:?}"
+                    );
+                    if frame >= 3 {
+                        assert!(
+                            (win_rect.height() - prev_h).abs() <= 1.0,
+                            "Window height ratcheted on {w}x{h} (rows={row_count}, frame={frame}): prev={prev_h}, cur={}",
+                            win_rect.height()
+                        );
+                    }
+                    prev_h = win_rect.height();
+                }
+            }
+        }
+    }
 }

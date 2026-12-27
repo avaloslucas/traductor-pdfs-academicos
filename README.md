@@ -1,19 +1,17 @@
-# Traductor de PDFs Académicos — Motor HTML y GUI (v1.7.1)
+# Traductor de PDFs Académicos — Motor HTML y GUI (v1.7.2)
 
 Aplicación de escritorio en **Rust (`egui`/`eframe`)** empaquetada como `.AppImage` autocontenida (**Traductor PDF a HTML**) junto con la plantilla de carpeta y el motor Python/HTML/CSS/JS para **organizar, extraer, traducir (o convertir directamente sin IA), validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y 100% offline**.
 
-📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.7.1)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
+📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.7.2)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación GUI (`traductor-gui/`), la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
 
-## Novedades de la última versión (v1.7.1)
+## Novedades de la última versión (v1.7.2)
 
-- **Auditoría QA y optimización del pipeline y motor (`_motor/`):**
-  - Caché del título traducido en `work/titulo_es.json` con clave de título fuente (`src`/`es`), invalidando automáticamente si el usuario edita el título antes de reanudar.
-  - `dividir_fuente.py` se ejecuta antes de lanzar en paralelo título + guías clínicas (*fail-fast* sin consumir llamadas IA si falla la fragmentación).
-  - `validar_html.py` incorpora `--directo` y `--sin-guias` (cero falsos errores en modo *Solo HTML* o sin guías) y valida tablas numeradas con guion/inglés (`TABLE 1-1` / `Table`).
-  - `extraer_libro.py` limpia PNGs previos de cada capítulo al re-extraer y `ensamblar_indice.py` normaliza rutas y conteo de figuras/tablas.
-  - `llm.rs` evita reintentos inútiles ante errores permanentes `auto-denied` de CLIs y `scripts/cargo-fast` acelera compilaciones locales con `mold`/`lld` y `sccache`. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Corrección de desborde vertical y redimensionado en «Progreso» y «Acerca de»:**
+  - Eliminado el bucle de autoexpansión vertical en `progress_body_scroll` (`auto_shrink([false, true])` + reserva exacta de `64 px` para el pie de ventana) que hacía crecer la ventana de progreso fuera del borde inferior del monitor y ocultaba el tirador de redimensionado (especialmente con zoom ≥120%).
+  - Nuevo helper unificado `modal_window_bounds` que descuenta barra de título y márgenes externos (`40 × 84 px`) y aplica `.constrain_to(...)`, garantizando que ambos modales quepan íntegros dentro del monitor y se puedan redimensionar libremente en cualquier resolución o nivel de zoom (`70%–200%`).
+  - Truncado adaptativo de columnas en la tabla de capítulos para estrechar la ventana horizontalmente sin trabas. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## Estructura de la carpeta
 

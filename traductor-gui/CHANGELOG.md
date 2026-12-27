@@ -1,5 +1,11 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.7.2 — 2026-12-26
+- **Corrección de desborde vertical y redimensionado en «Progreso» y «Acerca de»**:
+  - Eliminado el bucle de autoexpansión vertical en `progress_body_scroll` (`auto_shrink([false, true])` + reserva exacta de `64 px` para el pie de ventana) que hacía crecer la ventana de progreso hasta salirse por el borde inferior del monitor y ocultaba el tirador de redimensionado (especialmente con zoom ≥120%).
+  - Nuevo helper unificado `modal_window_bounds` que descuenta barra de título y márgenes externos (`40 × 84 px`) y aplica `.constrain_to(...)`, garantizando que ambos modales quepan íntegros dentro del monitor y permitan redimensionarse libremente en cualquier resolución o nivel de zoom (`70%–200%`).
+  - Truncado adaptativo de columnas en la tabla de capítulos para permitir estrechar la ventana horizontalmente sin trabas.
+
 ## v1.7.1 — 2026-12-26
 - **Corrección de errores y optimización (auditoría QA)**:
   - Caché del título traducido en `work/titulo_es.json` con clave de título fuente (`src`/`es`), invalidando automáticamente si el usuario edita el título manualmente antes de reanudar.
