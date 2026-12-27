@@ -22,9 +22,9 @@ use crate::pipeline::{
 };
 use crate::runtime::RuntimePaths;
 use crate::updater::{
-    check_and_update_from_github, current_appimage_path, detect_installed_app,
-    install_appimage_file, relaunch_appimage, uninstall_installed_app, InstalledAppInfo,
-    ReleaseInfo, UpdateOutcome,
+    check_and_update_from_github, check_startup_update, current_appimage_path,
+    detect_installed_app, install_appimage_file, relaunch_appimage, uninstall_installed_app,
+    InstalledAppInfo, ReleaseInfo, UpdateOutcome,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2,
@@ -51,6 +51,7 @@ enum AsyncUiMsg {
     OllamaModels(Result<Vec<String>, String>),
     LmStudioModels(Result<Vec<String>, String>),
     AiDetected(DetectionReport),
+    StartupUpdateAvailable(Option<ReleaseInfo>),
     UpdateFinished(Result<UpdateOutcome, String>),
     AppImageActionDone(Result<String, String>),
 }
@@ -121,6 +122,8 @@ struct TraductorApp {
     show_about_window: bool,
     installed_app: Option<InstalledAppInfo>,
     updating_app: bool,
+    available_update: Option<ReleaseInfo>,
+    update_banner_dismissed: bool,
     latest_release: Option<ReleaseInfo>,
     updater_status: Option<(bool, String)>,
     pending_exit_at: Option<Instant>,
@@ -202,6 +205,8 @@ impl TraductorApp {
             show_about_window: false,
             installed_app: detect_installed_app(),
             updating_app: false,
+            available_update: None,
+            update_banner_dismissed: false,
             latest_release: None,
             updater_status: None,
             pending_exit_at: None,
@@ -212,6 +217,7 @@ impl TraductorApp {
             }
         }
         app.trigger_ai_detection();
+        app.trigger_startup_update_check(cc.egui_ctx.clone());
         app
     }
 
@@ -494,6 +500,38 @@ impl TraductorApp {
         });
     }
 
+    fn trigger_startup_update_check(&self, ctx: egui::Context) {
+        let repo = self.cfg.github_repo.trim().to_string();
+        if repo.is_empty() {
+            return;
+        }
+        let installed = self.installed_app.clone();
+        let lang = self.lang();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let rel = check_startup_update(&repo, APP_VERSION, installed, lang).await;
+            let _ = tx.send(AsyncUiMsg::StartupUpdateAvailable(rel));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_auto_update(&mut self) {
+        if self.updating_app || self.running {
+            return;
+        }
+        self.cfg.save();
+        self.updating_app = true;
+        self.updater_status = None;
+        let repo = self.cfg.github_repo.clone();
+        let installed = detect_installed_app();
+        let lang = self.lang();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let res = check_and_update_from_github(&repo, APP_VERSION, installed, lang).await;
+            let _ = tx.send(AsyncUiMsg::UpdateFinished(res));
+        });
+    }
+
     fn request_cancel(&mut self) {
         if self.running && !self.cancelling {
             self.cancelling = true;
@@ -594,6 +632,12 @@ impl TraductorApp {
                     self.selected_auto_idx = 0;
                     self.detection = report;
                 }
+                AsyncUiMsg::StartupUpdateAvailable(maybe_rel) => {
+                    if let Some(rel) = maybe_rel {
+                        self.latest_release = Some(rel.clone());
+                        self.available_update = Some(rel);
+                    }
+                }
                 AsyncUiMsg::UpdateFinished(res) => {
                     self.updating_app = false;
                     self.installed_app = detect_installed_app();
@@ -601,6 +645,7 @@ impl TraductorApp {
                         Ok(outcome) => {
                             self.latest_release = Some(outcome.release);
                             if let Some(new_bin) = outcome.relaunch_path {
+                                self.available_update = None;
                                 self.cfg.save();
                                 match relaunch_appimage(&new_bin, lang) {
                                     Ok(()) => {
@@ -617,6 +662,7 @@ impl TraductorApp {
                                     }
                                 }
                             } else {
+                                self.available_update = None;
                                 self.updater_status = Some((true, outcome.message));
                             }
                         }
@@ -1813,7 +1859,7 @@ impl TraductorApp {
                 self.updater_status = None;
                 let tx = self.ui_tx.clone();
                 self.rt.spawn(async move {
-                    let res = install_appimage_file(&app_path, false, lang)
+                    let res = install_appimage_file(&app_path, false, None, lang)
                         .await
                         .map(|(_, msg)| msg);
                     let _ = tx.send(AsyncUiMsg::AppImageActionDone(res));
@@ -1842,16 +1888,7 @@ impl TraductorApp {
         }
 
         if trigger_update {
-            self.cfg.save();
-            self.updating_app = true;
-            self.updater_status = None;
-            let repo = self.cfg.github_repo.clone();
-            let installed = detect_installed_app();
-            let tx = self.ui_tx.clone();
-            self.rt.spawn(async move {
-                let res = check_and_update_from_github(&repo, APP_VERSION, installed, lang).await;
-                let _ = tx.send(AsyncUiMsg::UpdateFinished(res));
-            });
+            self.start_auto_update();
         }
     }
 }
@@ -2065,6 +2102,103 @@ impl eframe::App for TraductorApp {
             self.set_language(ctx, next_lang);
         }
         let lang = self.lang();
+
+        // ================= SILENT STARTUP UPDATE OFFER (ONLY WHEN NEWER) =================
+        let mut banner_trigger_update = false;
+        if let Some(rel) = self.available_update.clone() {
+            if !self.update_banner_dismissed {
+                egui::TopBottomPanel::top("update_banner")
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(ui_kit::ACCENT_SOFT)
+                            .inner_margin(Margin::symmetric(16, 6))
+                            .stroke(Stroke::new(1.0, ui_kit::ACCENT)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if self.updating_app {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}...",
+                                        t(
+                                            lang,
+                                            "Descargando e instalando",
+                                            "Downloading and installing"
+                                        ),
+                                        rel.tag
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(Color32::WHITE),
+                                );
+                            } else {
+                                ui_kit::status_dot(ui, ui_kit::ACCENT, true);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {} ({} v{APP_VERSION})",
+                                        t(
+                                            lang,
+                                            "Nueva actualización disponible:",
+                                            "New update available:"
+                                        ),
+                                        rel.tag,
+                                        t(lang, "actual", "current")
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(Color32::WHITE),
+                                );
+                                if let Some((false, err)) = &self.updater_status {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("· {err}"))
+                                                .small()
+                                                .color(ui_kit::ERR),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(err);
+                                }
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if !self.updating_app
+                                        && ui_kit::ghost_button(
+                                            ui,
+                                            true,
+                                            t(lang, "Más tarde", "Later"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.update_banner_dismissed = true;
+                                    }
+                                    if ui_kit::primary_button(
+                                        ui,
+                                        !self.updating_app && !self.running,
+                                        t(lang, "Actualizar ahora", "Update now"),
+                                        Vec2::new(118.0, 24.0),
+                                    )
+                                    .on_hover_text(t(
+                                        lang,
+                                        "Descarga la nueva versión, actualiza el lanzador de GNOME, borra la previa y reinicia automáticamente",
+                                        "Downloads the new version, updates the GNOME launcher, removes the previous version, and restarts automatically",
+                                    ))
+                                    .clicked()
+                                    {
+                                        banner_trigger_update = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+        }
+        if banner_trigger_update {
+            self.start_auto_update();
+        }
 
         // ================= BOTTOM ACTION BAR =================
         egui::TopBottomPanel::bottom("footer")

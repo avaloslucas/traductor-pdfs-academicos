@@ -1,5 +1,13 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.7.5 — 2026-12-27
+- **Comprobación silenciosa de actualizaciones al iniciar**:
+  - Al abrir la app, consulta en segundo plano GitHub Releases (`check_startup_update`). Si no hay nueva versión (o sin conexión), no muestra absolutamente nada.
+  - Si existe un release más reciente, muestra una barra discreta bajo la cabecera ofreciendo **Actualizar ahora** (descarga, actualiza `~/AppImages/` + lanzador GNOME, borra la versión previa y reinicia automáticamente) o **Más tarde**.
+- **Sincronización garantizada del lanzador `.desktop` de GNOME al actualizar**:
+  - Nueva función `sync_desktop_launcher` en `updater.rs` ejecutada siempre tras instalar/actualizar: verifica y reescribe atómicamente `~/.local/share/applications/appimage-setup-traductor-pdf-a-html.desktop` con `Exec=`, `X-AppImage-Setup-Path=`, `X-AppImage-Setup-File=`, `X-AppImage-Version=` y `StartupWMClass=traductor-pdf-a-html` apuntando a la nueva `.AppImage`, elimina lanzadores `.desktop` duplicados/obsoletos y refresca `update-desktop-database` e iconos.
+  - `appimage-setup` actualizado para escribir `X-AppImage-Setup=true` / `X-AppImage-Setup-File`, deducir `X-AppImage-Version` del nombre del archivo si falta y limpiar variantes obsoletas por `StartupWMClass`.
+
 ## v1.7.4 — 2026-12-27
 - **Recordatorio automático de última posición de lectura en los HTML generados**:
   - `_motor/plantilla/app.js` guarda automáticamente por libro (`localStorage`, clave `<bookSlug>_reading_pos_v1`) el capítulo, bloque/párrafo exacto y posición relativa al desplazarse (con debounce de 450 ms, `visibilitychange`, `pagehide` y `beforeunload`).

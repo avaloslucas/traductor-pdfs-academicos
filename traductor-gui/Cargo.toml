@@ -1,6 +1,6 @@
 [package]
 name = "traductor-pdf-a-html"
-version = "1.7.4"
+version = "1.7.5"
 edition = "2021"
 description = "GUI autocontenida en Rust para traducir documentos y libros PDF a HTML autocontenidos con temas personalizables"
 

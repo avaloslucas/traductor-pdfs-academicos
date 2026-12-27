@@ -158,11 +158,7 @@ fn parse_exec_path(exec_val: &str) -> Option<PathBuf> {
 
 /// Detects whether Traductor PDF a HTML is currently installed in the desktop menu + ~/AppImages.
 pub fn detect_installed_app() -> Option<InstalledAppInfo> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let xdg_data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"));
-    let apps_dir = xdg_data.join("applications");
+    let apps_dir = xdg_data_home_dir()?.join("applications");
 
     let mut candidates = vec![apps_dir.join("appimage-setup-traductor-pdf-a-html.desktop")];
     if let Ok(entries) = std::fs::read_dir(&apps_dir) {
@@ -365,9 +361,247 @@ fn extract_release_info(
     })
 }
 
+fn xdg_data_home_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+        let p = PathBuf::from(dir);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))
+}
+
+fn canonical_desktop_path() -> Option<PathBuf> {
+    xdg_data_home_dir().map(|d| d.join("applications/appimage-setup-traductor-pdf-a-html.desktop"))
+}
+
+fn is_traductor_desktop_entry(path: &Path, content: &str) -> bool {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if fname.contains("traductor-pdf-a-html") || fname.contains("traductor_pdf_a_html") {
+        return true;
+    }
+    let lower = content.to_lowercase();
+    lower.contains("startupwmclass=traductor-pdf-a-html")
+        || lower.contains("traductor_pdf_a_html")
+        || lower.contains("traductor-pdf-a-html")
+        || lower.contains("name=traductor pdf a html")
+}
+
+/// Guarantees that GNOME's `.desktop` launcher points strictly to `installed_bin`
+/// (`Exec=`, `X-AppImage-Setup-Path=`, `X-AppImage-Setup-File=`, `X-AppImage-Version=`),
+/// removes any duplicate/stale `.desktop` files for older versions, and refreshes the
+/// desktop database so GNOME immediately launches the new version.
+pub fn sync_desktop_launcher(
+    installed_bin: &Path,
+    version_hint: Option<&str>,
+    lang: UiLanguage,
+) -> Result<PathBuf, String> {
+    if !installed_bin.is_file() {
+        return Err(format!(
+            "{}: {}",
+            t(
+                lang,
+                "No se encontró la AppImage instalada para actualizar el lanzador",
+                "Could not find the installed AppImage to update the launcher"
+            ),
+            installed_bin.display()
+        ));
+    }
+
+    let xdg_data = xdg_data_home_dir().ok_or_else(|| {
+        t(
+            lang,
+            "No se pudo determinar ~/.local/share para el lanzador .desktop.",
+            "Could not determine ~/.local/share for the .desktop launcher.",
+        )
+        .to_string()
+    })?;
+    let apps_dir = xdg_data.join("applications");
+    let icons_dir = xdg_data.join("icons/appimage-setup");
+    std::fs::create_dir_all(&apps_dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            t(
+                lang,
+                "No se pudo crear la carpeta de lanzadores",
+                "Could not create desktop launchers directory"
+            )
+        )
+    })?;
+
+    let desktop_file = apps_dir.join("appimage-setup-traductor-pdf-a-html.desktop");
+    let existing_content = std::fs::read_to_string(&desktop_file).unwrap_or_default();
+
+    let file_name = installed_bin
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Traductor_PDF_a_HTML.AppImage");
+    let expected_exec = format!("\"{}\" %f", installed_bin.display());
+    let expected_path = installed_bin.display().to_string();
+
+    let resolved_version = version_hint
+        .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| extract_version_from_filename(file_name))
+        .or_else(|| desktop_key(&existing_content, "X-AppImage-Version"));
+
+    let existing_icon = desktop_key(&existing_content, "Icon").filter(|i| Path::new(i).is_file());
+    let icon_val = existing_icon
+        .or_else(|| {
+            let svg = icons_dir.join("traductor-pdf-a-html.svg");
+            svg.is_file().then(|| svg.display().to_string())
+        })
+        .or_else(|| {
+            let png = icons_dir.join("traductor-pdf-a-html.png");
+            png.is_file().then(|| png.display().to_string())
+        })
+        .unwrap_or_else(|| "traductor-pdf-a-html".to_string());
+
+    let comment = desktop_key(&existing_content, "Comment").unwrap_or_else(|| {
+        "Traduce libros y documentos PDF a HTML autocontenidos con temas personalizables"
+            .to_string()
+    });
+    let categories =
+        desktop_key(&existing_content, "Categories").unwrap_or_else(|| "Office;".to_string());
+    let mime_type = desktop_key(&existing_content, "MimeType")
+        .unwrap_or_else(|| "application/pdf;".to_string());
+
+    let needs_rewrite = desktop_key(&existing_content, "Exec").as_deref()
+        != Some(expected_exec.as_str())
+        || desktop_key(&existing_content, "X-AppImage-Setup-Path").as_deref()
+            != Some(expected_path.as_str())
+        || desktop_key(&existing_content, "X-AppImage-Setup-File").as_deref() != Some(file_name)
+        || (resolved_version.is_some()
+            && desktop_key(&existing_content, "X-AppImage-Version") != resolved_version)
+        || desktop_key(&existing_content, "StartupWMClass").as_deref()
+            != Some("traductor-pdf-a-html");
+
+    if needs_rewrite {
+        let mut out = String::with_capacity(512);
+        out.push_str("[Desktop Entry]\n");
+        out.push_str("Type=Application\n");
+        out.push_str("Name=Traductor PDF a HTML\n");
+        out.push_str(&format!("Comment={comment}\n"));
+        out.push_str(&format!("Exec={expected_exec}\n"));
+        out.push_str(&format!("Icon={icon_val}\n"));
+        out.push_str(&format!("Categories={categories}\n"));
+        out.push_str(&format!("MimeType={mime_type}\n"));
+        out.push_str("Terminal=false\n");
+        out.push_str("StartupNotify=true\n");
+        out.push_str("StartupWMClass=traductor-pdf-a-html\n");
+        if let Some(ver) = &resolved_version {
+            out.push_str(&format!("X-AppImage-Version={ver}\n"));
+        }
+        out.push_str("X-AppImage-Setup=true\n");
+        out.push_str(&format!("X-AppImage-Setup-File={file_name}\n"));
+        out.push_str(&format!("X-AppImage-Setup-Path={expected_path}\n"));
+
+        let tmp = apps_dir.join(format!(
+            "appimage-setup-traductor-pdf-a-html.desktop.tmp.{}",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &out).map_err(|e| {
+            format!(
+                "{}: {e}",
+                t(
+                    lang,
+                    "No se pudo escribir el lanzador .desktop actualizado",
+                    "Failed to write updated .desktop launcher"
+                )
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+        }
+        std::fs::rename(&tmp, &desktop_file).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!(
+                "{}: {e}",
+                t(
+                    lang,
+                    "No se pudo reemplazar el lanzador .desktop de GNOME",
+                    "Failed to replace GNOME .desktop launcher"
+                )
+            )
+        })?;
+    }
+
+    // Remove any duplicate/stale .desktop files pointing to older versions
+    let canon_main = std::fs::canonicalize(&desktop_file).unwrap_or_else(|_| desktop_file.clone());
+    if let Ok(entries) = std::fs::read_dir(&apps_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("desktop") {
+                continue;
+            }
+            let canon_p = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if canon_p == canon_main {
+                continue;
+            }
+            if let Ok(txt) = std::fs::read_to_string(&p) {
+                if is_traductor_desktop_entry(&p, &txt) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
+    // Refresh desktop & icon databases so GNOME immediately sees the updated launcher
+    if let Some(bin) = crate::detect::find_binary("update-desktop-database") {
+        let _ = std::process::Command::new(bin)
+            .arg(&apps_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let hicolor = xdg_data.join("icons/hicolor");
+    if hicolor.is_dir() {
+        if let Some(bin) = crate::detect::find_binary("gtk-update-icon-cache") {
+            let _ = std::process::Command::new(bin)
+                .args(["-q", "-t"])
+                .arg(&hicolor)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    // Final verification: assert the on-disk launcher truly points to the new AppImage
+    let verified = std::fs::read_to_string(&desktop_file).unwrap_or_default();
+    let exec_ok = desktop_key(&verified, "Exec")
+        .and_then(|e| parse_exec_path(&e))
+        .map(|p| p == installed_bin)
+        .unwrap_or(false);
+    let path_ok = desktop_key(&verified, "X-AppImage-Setup-Path")
+        .map(|p| PathBuf::from(p) == installed_bin)
+        .unwrap_or(false);
+    if !exec_ok || !path_ok {
+        return Err(format!(
+            "{} ({})",
+            t(
+                lang,
+                "El lanzador .desktop de GNOME no apunta a la nueva versión",
+                "GNOME .desktop launcher does not point to the new version"
+            ),
+            desktop_file.display()
+        ));
+    }
+
+    Ok(desktop_file)
+}
+
 pub async fn install_appimage_file(
     appimage_path: &Path,
     move_file: bool,
+    version_hint: Option<&str>,
     lang: UiLanguage,
 ) -> Result<(PathBuf, String), String> {
     let exec_bin = prepare_setup_runner(lang)?;
@@ -406,29 +640,27 @@ pub async fn install_appimage_file(
         .unwrap_or("");
     let installed_bin = if let Some(appimage_dir) = appimage_install_dir() {
         let bin = appimage_dir.join(file_name);
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let xdg_data = std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".local/share"));
-            let desktop_file =
-                xdg_data.join("applications/appimage-setup-traductor-pdf-a-html.desktop");
-            if !bin.is_file() || !desktop_file.is_file() {
-                return Err(format!(
-                    "{} ({} / {})",
-                    t(
-                        lang,
-                        "appimage-setup terminó pero no se verificó la instalación en el menú",
-                        "appimage-setup exited but the menu installation could not be verified"
-                    ),
-                    bin.display(),
-                    desktop_file.display()
-                ));
-            }
+        if !bin.is_file() {
+            return Err(format!(
+                "{} ({})",
+                t(
+                    lang,
+                    "appimage-setup terminó pero la nueva AppImage no apareció en ~/AppImages",
+                    "appimage-setup exited but the new AppImage was not found in ~/AppImages"
+                ),
+                bin.display()
+            ));
         }
         bin
     } else {
         appimage_path.to_path_buf()
     };
+
+    // Always verify/sync GNOME's .desktop launcher so Exec= and X-AppImage-Version
+    // can never stay pinned to an older version.
+    if canonical_desktop_path().is_some() {
+        sync_desktop_launcher(&installed_bin, version_hint, lang)?;
+    }
 
     Ok((
         installed_bin,
@@ -722,7 +954,7 @@ pub async fn download_and_install_release(
         }
     }
 
-    let install_res = install_appimage_file(&dst_file, true, lang).await;
+    let install_res = install_appimage_file(&dst_file, true, Some(&info.tag), lang).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let (new_appimage, _) = install_res?;
 
@@ -822,6 +1054,28 @@ pub fn relaunch_appimage(appimage_path: &Path, lang: UiLanguage) -> Result<(), S
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+/// Silent startup check: returns `Some(ReleaseInfo)` only when GitHub has a
+/// strictly newer release than the running or installed version. Returns `None`
+/// when already up to date, offline, or on any error so nothing is shown.
+pub async fn check_startup_update(
+    repo: &str,
+    running_version: &str,
+    installed: Option<InstalledAppInfo>,
+    lang: UiLanguage,
+) -> Option<ReleaseInfo> {
+    let rel = check_github_release(repo, running_version, lang).await.ok()?;
+    let installed_older = installed
+        .as_ref()
+        .and_then(|i| i.version.as_deref())
+        .map(|v| is_newer_version(&rel.tag, v))
+        .unwrap_or(false);
+    if rel.is_newer || installed_older {
+        Some(rel)
+    } else {
+        None
     }
 }
 
@@ -934,6 +1188,60 @@ mod tests {
         assert!(!is_valid_elf_bytes(b"<!DOCTYPE html>"));
         assert!(!is_valid_elf_bytes(b""));
         assert!(relaunch_appimage(Path::new("/nonexistent/missing.AppImage"), UiLanguage::Es).is_err());
+    }
+
+    #[test]
+    fn test_sync_desktop_launcher_replaces_old_version_and_duplicates() {
+        let tmp = std::env::temp_dir().join(format!(
+            "traductor-desktop-sync-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let xdg = tmp.join("xdg");
+        let apps = xdg.join("applications");
+        let icons = xdg.join("icons/appimage-setup");
+        let appdir = tmp.join("AppImages");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(&icons).unwrap();
+        std::fs::create_dir_all(&appdir).unwrap();
+
+        let new_bin = appdir.join("Traductor_PDF_a_HTML-v1.7.5-x86_64.AppImage");
+        std::fs::write(&new_bin, b"\x7fELFdummy").unwrap();
+        std::fs::write(icons.join("traductor-pdf-a-html.svg"), "<svg/>").unwrap();
+
+        // Simulate stale main .desktop pointing to old v1.7.2 + duplicate launcher
+        let main_desktop = apps.join("appimage-setup-traductor-pdf-a-html.desktop");
+        std::fs::write(
+            &main_desktop,
+            "[Desktop Entry]\nType=Application\nName=Traductor PDF a HTML\nExec=\"/old/Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage\" %f\nX-AppImage-Version=1.7.2\nX-AppImage-Setup-Path=/old/Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage\n",
+        )
+        .unwrap();
+        let dup_desktop = apps.join("appimage-setup-traductor_pdf_a_html.desktop");
+        std::fs::write(
+            &dup_desktop,
+            "[Desktop Entry]\nType=Application\nName=Traductor PDF a HTML\nExec=\"/old/Traductor_PDF_a_HTML-v1.7.0-x86_64.AppImage\"\n",
+        )
+        .unwrap();
+
+        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("XDG_DATA_HOME", &xdg);
+        let res = sync_desktop_launcher(&new_bin, Some("v1.7.5"), UiLanguage::Es);
+        if let Some(prev) = prev_xdg {
+            std::env::set_var("XDG_DATA_HOME", prev);
+        } else {
+            std::env::remove_var("XDG_DATA_HOME");
+        }
+
+        let updated = res.expect("sync_desktop_launcher should succeed");
+        let content = std::fs::read_to_string(&updated).unwrap();
+        assert!(content.contains(&format!("Exec=\"{}\" %f", new_bin.display())));
+        assert!(content.contains(&format!("X-AppImage-Setup-Path={}", new_bin.display())));
+        assert!(content.contains("X-AppImage-Setup-File=Traductor_PDF_a_HTML-v1.7.5-x86_64.AppImage"));
+        assert!(content.contains("X-AppImage-Version=1.7.5"));
+        assert!(content.contains("StartupWMClass=traductor-pdf-a-html"));
+        assert!(!dup_desktop.exists(), "Stale duplicate launcher should be removed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]

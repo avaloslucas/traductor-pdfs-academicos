@@ -248,6 +248,9 @@ install_appimage() {
       wm_class="$(basename "$src_desktop" .desktop)"
     fi
   fi
+  if [[ -z "$app_ver" && "$base_file" =~ -v([0-9]+\.[0-9]+(\.[0-9]+)?) ]]; then
+    app_ver="${BASH_REMATCH[1]}"
+  fi
 
   local desktop_tmp="${desktop_file}.tmp.$$"
   {
@@ -263,10 +266,13 @@ install_appimage() {
     echo "StartupNotify=true"
     [[ -n "$wm_class" ]] && echo "StartupWMClass=$wm_class"
     [[ -n "$app_ver" ]] && echo "X-AppImage-Version=$app_ver"
+    echo "X-AppImage-Setup=true"
+    echo "X-AppImage-Setup-File=$base_file"
     echo "X-AppImage-Setup-Path=$dest_appimage"
   } > "$desktop_tmp"
   chmod 644 "$desktop_tmp"
   mv -f "$desktop_tmp" "$desktop_file"
+  touch "$desktop_file"
 
   [[ -f "$dest_appimage" && -f "$desktop_file" ]] || die "No se pudo verificar el lanzador instalado ($desktop_file)."
 
@@ -283,7 +289,7 @@ install_appimage() {
     if [[ -n "$app_prefix" ]] && grep -q "$app_prefix" "$stale_d" 2>/dev/null; then
       rm -f "$stale_d"
       info "Lanzador obsoleto eliminado: $(basename "$stale_d")"
-    elif [[ "$slug" == "traductor-pdf-a-html" ]] && grep -qiE "traductor[_ -]pdf[_ -]a[_ -]html" "$stale_d" 2>/dev/null; then
+    elif [[ "$slug" == "traductor-pdf-a-html" ]] && grep -qiE "traductor[_ -]pdf[_ -]a[_ -]html|StartupWMClass=traductor-pdf-a-html" "$stale_d" 2>/dev/null; then
       rm -f "$stale_d"
       info "Lanzador obsoleto eliminado: $(basename "$stale_d")"
     fi

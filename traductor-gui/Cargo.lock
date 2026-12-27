@@ -3698,7 +3698,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "traductor-pdf-a-html"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "directories",
  "eframe",
