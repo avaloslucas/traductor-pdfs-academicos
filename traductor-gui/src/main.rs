@@ -22,8 +22,8 @@ use crate::pipeline::{
 };
 use crate::runtime::RuntimePaths;
 use crate::updater::{
-    check_github_release, current_appimage_path, download_and_install_release,
-    install_appimage_file, ReleaseInfo,
+    check_and_update_from_github, current_appimage_path, detect_installed_app,
+    install_appimage_file, uninstall_installed_app, InstalledAppInfo, ReleaseInfo,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2,
@@ -50,7 +50,7 @@ enum AsyncUiMsg {
     OllamaModels(Result<Vec<String>, String>),
     LmStudioModels(Result<Vec<String>, String>),
     AiDetected(DetectionReport),
-    UpdateChecked(Result<ReleaseInfo, String>),
+    UpdateFinished(Result<(ReleaseInfo, String), String>),
     AppImageActionDone(Result<String, String>),
 }
 
@@ -118,7 +118,7 @@ struct TraductorApp {
 
     // About & AppImage updater
     show_about_window: bool,
-    checking_update: bool,
+    installed_app: Option<InstalledAppInfo>,
     updating_app: bool,
     latest_release: Option<ReleaseInfo>,
     updater_status: Option<(bool, String)>,
@@ -198,7 +198,7 @@ impl TraductorApp {
             saved_html_path: None,
             save_feedback: None,
             show_about_window: false,
-            checking_update: false,
+            installed_app: detect_installed_app(),
             updating_app: false,
             latest_release: None,
             updater_status: None,
@@ -591,38 +591,22 @@ impl TraductorApp {
                     self.selected_auto_idx = 0;
                     self.detection = report;
                 }
-                AsyncUiMsg::UpdateChecked(res) => {
-                    self.checking_update = false;
+                AsyncUiMsg::UpdateFinished(res) => {
+                    self.updating_app = false;
+                    self.installed_app = detect_installed_app();
                     match res {
-                        Ok(info) => {
-                            let msg = if info.is_newer {
-                                format!(
-                                    "{}: {} ({})",
-                                    t(lang, "Nueva versión disponible", "New version available"),
-                                    info.tag,
-                                    info.asset_name
-                                )
-                            } else {
-                                format!(
-                                    "{} (v{APP_VERSION}).",
-                                    t(
-                                        lang,
-                                        "Ya tienes la última versión",
-                                        "You already have the latest version"
-                                    )
-                                )
-                            };
+                        Ok((info, msg)) => {
                             self.updater_status = Some((true, msg));
                             self.latest_release = Some(info);
                         }
                         Err(e) => {
-                            self.latest_release = None;
                             self.updater_status = Some((false, e));
                         }
                     }
                 }
                 AsyncUiMsg::AppImageActionDone(res) => {
                     self.updating_app = false;
+                    self.installed_app = detect_installed_app();
                     self.updater_status = Some(match res {
                         Ok(s) => (true, s),
                         Err(e) => (false, e),
@@ -653,6 +637,9 @@ impl TraductorApp {
                         if phase == PhaseId::Translate && status == PhaseStatus::Active {
                             self.translate_started_at = Some(Instant::now());
                         }
+                    }
+                    PipelineEvent::BookTitleResolved(resolved_title) => {
+                        self.book_title = resolved_title;
                     }
                     PipelineEvent::UnitsPlan(plan) => {
                         self.unit_progress = plan;
@@ -1480,9 +1467,9 @@ impl TraductorApp {
         let lang = self.lang();
         let mut open = self.show_about_window;
         let mut close_clicked = false;
-        let mut trigger_check = false;
         let mut trigger_install_local = false;
-        let mut trigger_download_update = false;
+        let mut trigger_uninstall = false;
+        let mut trigger_update = false;
 
         let screen = ctx.screen_rect();
         let max_w = (screen.width() - 32.0).max(320.0);
@@ -1607,16 +1594,50 @@ impl TraductorApp {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(11))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(t(
-                                lang,
-                                "Instalación y actualizaciones (appimage-setup)",
-                                "Installation & updates (appimage-setup)",
-                            ))
-                            .strong()
-                            .small()
-                            .color(ui_kit::TEXT_PRIMARY),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(t(
+                                    lang,
+                                    "Instalación y actualizaciones",
+                                    "Installation & updates",
+                                ))
+                                .strong()
+                                .small()
+                                .color(ui_kit::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(inst) = &self.installed_app {
+                                    let ver_lbl = inst
+                                        .version
+                                        .as_deref()
+                                        .map(|v| format!("v{v}"))
+                                        .unwrap_or_default();
+                                    let status_txt = if ver_lbl.is_empty() {
+                                        t(lang, "Instalada", "Installed").to_string()
+                                    } else {
+                                        format!(
+                                            "{} ({ver_lbl})",
+                                            t(lang, "Instalada", "Installed")
+                                        )
+                                    };
+                                    let tip = format!(
+                                        "{}\n{}",
+                                        inst.appimage_path.display(),
+                                        inst.desktop_path.display()
+                                    );
+                                    ui.label(RichText::new(status_txt).small().color(ui_kit::OK))
+                                        .on_hover_text(tip);
+                                    ui_kit::status_dot(ui, ui_kit::OK, true);
+                                } else {
+                                    ui.label(
+                                        RichText::new(t(lang, "No instalada", "Not installed"))
+                                            .small()
+                                            .color(ui_kit::TEXT_MUTED),
+                                    );
+                                    ui_kit::status_dot(ui, ui_kit::TEXT_MUTED, false);
+                                }
+                            });
+                        });
                         ui.add_space(6.0);
 
                         ui.horizontal(|ui| {
@@ -1627,7 +1648,7 @@ impl TraductorApp {
                             );
                             if ui
                                 .add_enabled(
-                                    !self.checking_update && !self.updating_app,
+                                    !self.updating_app,
                                     egui::TextEdit::singleline(&mut self.cfg.github_repo)
                                         .desired_width(f32::INFINITY)
                                         .hint_text(t(lang, "usuario/repositorio", "owner/repo")),
@@ -1638,55 +1659,57 @@ impl TraductorApp {
                             }
                         });
 
-                        ui.add_space(7.0);
-                        let busy = self.checking_update || self.updating_app;
+                        ui.add_space(8.0);
+                        let busy = self.updating_app;
+                        let is_installed = self.installed_app.is_some();
                         ui.horizontal_wrapped(|ui| {
-                            if ui_kit::secondary_button(
+                            if is_installed {
+                                if ui_kit::danger_button(
+                                    ui,
+                                    !busy,
+                                    t(lang, "Desinstalar", "Uninstall"),
+                                )
+                                .on_hover_text(t(
+                                    lang,
+                                    "Elimina el acceso del menú, el icono y la .AppImage de ~/AppImages",
+                                    "Removes the menu launcher, icon, and .AppImage from ~/AppImages",
+                                ))
+                                .clicked()
+                                {
+                                    trigger_uninstall = true;
+                                }
+                            } else if ui_kit::secondary_button(
                                 ui,
                                 !busy,
-                                t(lang, "Instalar en el menú", "Install to menu"),
+                                t(lang, "Instalar", "Install"),
                             )
                             .on_hover_text(t(
                                 lang,
                                 "Instala la .AppImage en ~/AppImages y crea el acceso en el menú del sistema",
-                                "Installs the .AppImage into ~/AppImages and adds a system menu shortcut",
+                                "Installs the .AppImage into ~/AppImages and creates a system menu launcher",
                             ))
                             .clicked()
                             {
                                 trigger_install_local = true;
                             }
-                            if ui_kit::secondary_button(
+
+                            if ui_kit::primary_button(
                                 ui,
                                 !busy,
-                                t(lang, "Buscar actualización", "Check updates"),
+                                t(lang, "Actualizar", "Update"),
+                                Vec2::new(112.0, 28.0),
                             )
                             .on_hover_text(t(
                                 lang,
-                                "Consulta el último release en GitHub Releases",
-                                "Checks the latest release on GitHub Releases",
+                                "Comprueba GitHub Releases; si hay nueva versión la instala y elimina la anterior",
+                                "Checks GitHub Releases; if a newer version exists, installs it and removes the previous one",
                             ))
                             .clicked()
                             {
-                                trigger_check = true;
+                                trigger_update = true;
                             }
+
                             if let Some(rel) = &self.latest_release {
-                                if rel.is_newer {
-                                    let btn_lbl = format!(
-                                        "{} {}",
-                                        t(lang, "Actualizar a", "Update to"),
-                                        rel.tag
-                                    );
-                                    if ui_kit::primary_button(
-                                        ui,
-                                        !busy,
-                                        &btn_lbl,
-                                        Vec2::new(140.0, 26.0),
-                                    )
-                                    .clicked()
-                                    {
-                                        trigger_download_update = true;
-                                    }
-                                }
                                 if !rel.html_url.is_empty()
                                     && ui_kit::ghost_button(
                                         ui,
@@ -1700,46 +1723,35 @@ impl TraductorApp {
                             }
                         });
 
-                        if self.checking_update {
-                            ui.add_space(5.0);
+                        if self.updating_app {
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
                                     RichText::new(t(
                                         lang,
-                                        "Consultando GitHub Releases...",
-                                        "Checking GitHub Releases...",
-                                    ))
-                                    .small()
-                                    .color(ui_kit::TEXT_SECONDARY),
-                                );
-                            });
-                        } else if self.updating_app {
-                            ui.add_space(5.0);
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new(t(
-                                        lang,
-                                        "Instalando / actualizando AppImage...",
-                                        "Installing / updating AppImage...",
+                                        "Procesando con appimage-setup / GitHub...",
+                                        "Processing with appimage-setup / GitHub...",
                                     ))
                                     .small()
                                     .color(ui_kit::TEXT_SECONDARY),
                                 );
                             });
                         } else if let Some((ok, msg)) = &self.updater_status {
-                            ui.add_space(5.0);
-                            ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.horizontal_top(|ui| {
                                 if *ok {
                                     ui_kit::icon_check(ui, ui_kit::OK);
                                 } else {
                                     ui_kit::icon_cross(ui, ui_kit::ERR);
                                 }
-                                ui.label(
-                                    RichText::new(msg)
-                                        .small()
-                                        .color(if *ok { ui_kit::OK } else { ui_kit::ERR }),
+                                ui.add(
+                                    egui::Label::new(RichText::new(msg).small().color(if *ok {
+                                        ui_kit::OK
+                                    } else {
+                                        ui_kit::ERR
+                                    }))
+                                    .wrap(),
                                 );
                             });
                         }
@@ -1756,18 +1768,6 @@ impl TraductorApp {
             });
 
         self.show_about_window = open && !close_clicked;
-
-        if trigger_check {
-            self.cfg.save();
-            self.checking_update = true;
-            self.updater_status = None;
-            let repo = self.cfg.github_repo.clone();
-            let tx = self.ui_tx.clone();
-            self.rt.spawn(async move {
-                let res = check_github_release(&repo, APP_VERSION, lang).await;
-                let _ = tx.send(AsyncUiMsg::UpdateChecked(res));
-            });
-        }
 
         if trigger_install_local {
             let target = current_appimage_path().or_else(|| {
@@ -1801,16 +1801,27 @@ impl TraductorApp {
             }
         }
 
-        if trigger_download_update {
-            if let Some(rel) = self.latest_release.clone() {
-                self.updating_app = true;
-                self.updater_status = None;
-                let tx = self.ui_tx.clone();
-                self.rt.spawn(async move {
-                    let res = download_and_install_release(rel, lang).await;
-                    let _ = tx.send(AsyncUiMsg::AppImageActionDone(res));
-                });
-            }
+        if trigger_uninstall {
+            self.updating_app = true;
+            self.updater_status = None;
+            let tx = self.ui_tx.clone();
+            self.rt.spawn(async move {
+                let res = uninstall_installed_app(lang).await;
+                let _ = tx.send(AsyncUiMsg::AppImageActionDone(res));
+            });
+        }
+
+        if trigger_update {
+            self.cfg.save();
+            self.updating_app = true;
+            self.updater_status = None;
+            let repo = self.cfg.github_repo.clone();
+            let installed = detect_installed_app();
+            let tx = self.ui_tx.clone();
+            self.rt.spawn(async move {
+                let res = check_and_update_from_github(&repo, APP_VERSION, installed, lang).await;
+                let _ = tx.send(AsyncUiMsg::UpdateFinished(res));
+            });
         }
     }
 }
@@ -1829,7 +1840,6 @@ impl eframe::App for TraductorApp {
             || self.inspecting
             || self.testing_connection
             || self.detecting_ai
-            || self.checking_update
             || self.updating_app
         {
             ctx.request_repaint_after(Duration::from_millis(80));
@@ -2008,6 +2018,7 @@ impl eframe::App for TraductorApp {
                             ))
                             .clicked()
                         {
+                            self.installed_app = detect_installed_app();
                             self.show_about_window = true;
                         }
                     });
@@ -3493,7 +3504,7 @@ impl eframe::App for TraductorApp {
                                                     !self.running,
                                                     egui::Slider::new(
                                                         &mut self.cfg.concurrency,
-                                                        1..=6,
+                                                        1..=8,
                                                     ),
                                                 )
                                                 .changed()

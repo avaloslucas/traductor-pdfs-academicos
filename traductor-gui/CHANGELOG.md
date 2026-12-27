@@ -1,5 +1,28 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.7.0 — 2026-12-26
+- **Traducción automática del título del libro al español**:
+  - En modo *Traducir*, el título del libro se traduce al español editorial (cacheado en `work/titulo_es.txt`) y se aplica al nombre sugerido del archivo final `.html`, la portada y el índice maestro.
+- **Gestión inteligente de instalación y actualizaciones en «Acerca de»**:
+  - Detección automática del estado instalado en el menú y `~/AppImages/` (`detect_installed_app`), mostrando versión instalada o modo portátil.
+  - Botón dinámico **Instalar / Desinstalar** según el estado detectado + botón **Actualizar** en 1 clic que comprueba GitHub Releases, descarga/verifica SHA-256, instala la nueva versión y elimina la anterior limpiamente.
+- **Optimización de velocidad de traducción y empaquetado**:
+  - Preparación en paralelo (`tokio::join!`) de fragmentación, traducción del título y guías clínicas.
+  - Caché inteligente de extracción PDF (`work/.extract_sig.json`) al reanudar, evitando re-extraer páginas y figuras sin cambios.
+  - Fragmentos ampliados (`7500 / 10500` palabras, ~25 % menos arranques de CLI), concurrencia optimizada (hasta 3 hilos CLI / 8 hilos API), pooling HTTP/2 (`tcp_nodelay`) y backoff más ágil.
+  - Codificación WebP paralela multihilo (`ThreadPoolExecutor`, `method=4`) en `_motor/scripts/empaquetar_unico.py` (3×–6× más rápido en libros con muchas figuras).
+- **Limpieza de código muerto y QA**:
+  - Eliminados todos los `#[allow(dead_code)]`, structs/campos/métodos sin uso (`ProviderKind::label`, `PhaseId::label`, `PdfChapterMeta`, `ThemeSpec` redundante, rutas heredadas `traductor-medico`) y ampliada la suite de pruebas unitarias.
+
+## v1.6.5 — 2026-12-26
+- **Extracción y recorte universal de figuras en `_motor/scripts/extraer_libro.py`**:
+  - `FIG_CAP_RE` y `TBL_CAP_RE` ampliados para soportar editoriales con guion (`FIGURE 1-1`, `Figure 2–4`, `TABLE 1-1`, estilo Wolters Kluwer / LWW / *Josephson* / McGraw-Hill), punto (`Fig. 1.1`, Elsevier/Springer), español (`Figura 1.1`, `Tabla 1-1`, `Cuadro 1.1`, `Gráfico`), sin punto (`Fig 1-1`) y suplementarias (`eFig.`, `Fig. S1`).
+  - Nuevo fallback `find_below_figure_bbox` para figuras cuyo pie aparece **encima** de la imagen.
+  - Emisión automática de marcadores `[[FIGURA: ...]]` en `source.txt` para imágenes relevantes sin pie estándar (agrupadas por proximidad), garantizando que las figuras recortadas siempre se integren en el HTML final.
+- **Actualizador y `appimage-setup` reforzados**:
+  - `updater.rs` copia el script `appimage-setup` fuera del punto de montaje FUSE de la AppImage en ejecución, limpia variables heredadas (`APPIMAGE`, `APPDIR`, `PYTHONHOME`, `LD_LIBRARY_PATH`) y verifica en disco tanto el nuevo `.AppImage` en `~/AppImages/` como el lanzador `.desktop` antes de confirmar éxito.
+  - `appimage-setup` escribe el `.desktop` de forma atómica y limpia cualquier lanzador `.desktop` o `.AppImage` previo obsoleto de la misma app para evitar accesos rotos en GNOME.
+
 ## v1.6.4 — 2026-12-26
 - **Ventanas «Progreso» y «Acerca de» responsivas y redimensionables**:
   - Eliminado `.anchor(CENTER_CENTER)` y el bucle de expansión horizontal de `phases_grid` que hacía que la ventana de progreso sobrepasara los bordes de la pantalla y ocultara los tiradores de redimensionado (especialmente con zoom ≥110%).

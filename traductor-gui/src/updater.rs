@@ -16,6 +16,13 @@ pub struct ReleaseInfo {
     pub is_newer: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct InstalledAppInfo {
+    pub appimage_path: PathBuf,
+    pub desktop_path: PathBuf,
+    pub version: Option<String>,
+}
+
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     let clean = raw.trim().trim_start_matches(['v', 'V']);
     let main = clean.split(['-', '+']).next().unwrap_or(clean);
@@ -90,6 +97,142 @@ pub fn current_appimage_path() -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
+fn desktop_key(content: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    for line in content.lines() {
+        if let Some(val) = line.strip_prefix(&prefix) {
+            let trimmed = val.trim().trim_end_matches('\r');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_version_from_filename(name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    let idx = lower.find("-v")?;
+    let rest = &name[idx + 2..];
+    let ver: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if parse_semver(&ver).is_some() {
+        Some(ver)
+    } else {
+        None
+    }
+}
+
+fn parse_exec_path(exec_val: &str) -> Option<PathBuf> {
+    let trimmed = exec_val.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(PathBuf::from(&rest[..end]))
+    } else {
+        trimmed.split_whitespace().next().map(PathBuf::from)
+    }
+}
+
+/// Detects whether Traductor PDF a HTML is currently installed in the desktop menu + ~/AppImages.
+pub fn detect_installed_app() -> Option<InstalledAppInfo> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let xdg_data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"));
+    let apps_dir = xdg_data.join("applications");
+
+    let mut candidates = vec![apps_dir.join("appimage-setup-traductor-pdf-a-html.desktop")];
+    if let Ok(entries) = std::fs::read_dir(&apps_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("desktop")
+                && !candidates.contains(&p)
+            {
+                let fname = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if fname.contains("traductor-pdf-a-html") || fname.contains("traductor_pdf_a_html")
+                {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+
+    for desktop_path in candidates {
+        if !desktop_path.is_file() {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&desktop_path) else {
+            continue;
+        };
+        let app_path = desktop_key(&content, "X-AppImage-Setup-Path")
+            .map(PathBuf::from)
+            .or_else(|| desktop_key(&content, "Exec").and_then(|e| parse_exec_path(&e)));
+        let Some(appimage_path) = app_path else {
+            continue;
+        };
+        if !appimage_path.is_file() {
+            continue;
+        }
+        let version = desktop_key(&content, "X-AppImage-Version").or_else(|| {
+            appimage_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(extract_version_from_filename)
+        });
+        return Some(InstalledAppInfo {
+            appimage_path,
+            desktop_path,
+            version,
+        });
+    }
+    None
+}
+
+fn prepare_setup_runner(lang: UiLanguage) -> Result<PathBuf, String> {
+    let setup_bin = find_appimage_setup().ok_or_else(|| {
+        t(
+            lang,
+            "No se encontró el script 'appimage-setup' ni en la AppImage ni en el sistema.",
+            "Could not find 'appimage-setup' inside the AppImage or on the system.",
+        )
+        .to_string()
+    })?;
+    let runner_dir = std::env::temp_dir().join("traductor-pdf-a-html-setup-runner");
+    let _ = std::fs::create_dir_all(&runner_dir);
+    let runner_script = runner_dir.join("appimage-setup");
+    if std::fs::copy(&setup_bin, &runner_script).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&runner_script, std::fs::Permissions::from_mode(0o755));
+        }
+        Ok(runner_script)
+    } else {
+        Ok(setup_bin)
+    }
+}
+
+fn clean_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.kill_on_drop(true)
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("ARGV0")
+        .env_remove("OWD")
+        .env_remove("PYTHONHOME")
+        .env_remove("TRADUCTOR_PYTHON")
+        .env_remove("TRADUCTOR_MOTOR_DIR")
+        .env_remove("LD_LIBRARY_PATH");
+    cmd
+}
+
 fn github_token() -> Option<String> {
     std::env::var("GITHUB_TOKEN")
         .ok()
@@ -116,7 +259,7 @@ fn build_gh_request(
 
 fn extract_release_info(
     val: &Value,
-    current_version: &str,
+    baseline_version: &str,
     lang: UiLanguage,
 ) -> Result<ReleaseInfo, String> {
     let tag = val["tag_name"]
@@ -189,7 +332,7 @@ fn extract_release_info(
         .find(|a| a["name"].as_str() == Some(sha_name.as_str()))
         .and_then(|a| a["browser_download_url"].as_str().map(|s| s.to_string()));
 
-    let is_newer = is_newer_version(&tag, current_version);
+    let is_newer = is_newer_version(&tag, baseline_version);
 
     Ok(ReleaseInfo {
         tag,
@@ -206,18 +349,9 @@ pub async fn install_appimage_file(
     move_file: bool,
     lang: UiLanguage,
 ) -> Result<String, String> {
-    let setup_bin = find_appimage_setup().ok_or_else(|| {
-        t(
-            lang,
-            "No se encontró el script 'appimage-setup' ni en la AppImage ni en el sistema.",
-            "Could not find 'appimage-setup' inside the AppImage or on the system.",
-        )
-        .to_string()
-    })?;
-
-    let mut cmd = Command::new(&setup_bin);
-    cmd.kill_on_drop(true)
-        .arg("--install")
+    let exec_bin = prepare_setup_runner(lang)?;
+    let mut cmd = clean_command(&exec_bin);
+    cmd.arg("--install")
         .arg(appimage_path)
         .arg("--name")
         .arg("Traductor PDF a HTML");
@@ -244,21 +378,78 @@ pub async fn install_appimage_file(
             if !stderr.is_empty() { stderr } else { stdout }
         ));
     }
-    Ok(if stdout.is_empty() {
-        t(
-            lang,
-            "Instalación completada en ~/AppImages y menú del sistema.",
-            "Installed to ~/AppImages and the system application menu.",
+
+    let file_name = appimage_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let appimage_dir = std::env::var_os("APPIMAGE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppImages"));
+        let xdg_data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"));
+        let installed_bin = appimage_dir.join(file_name);
+        let desktop_file =
+            xdg_data.join("applications/appimage-setup-traductor-pdf-a-html.desktop");
+        if !installed_bin.is_file() || !desktop_file.is_file() {
+            return Err(format!(
+                "{} ({} / {})",
+                t(
+                    lang,
+                    "appimage-setup terminó pero no se verificó la instalación en el menú",
+                    "appimage-setup exited but the menu installation could not be verified"
+                ),
+                installed_bin.display(),
+                desktop_file.display()
+            ));
+        }
+    }
+
+    Ok(t(
+        lang,
+        "Instalada correctamente en ~/AppImages y menú del sistema.",
+        "Installed successfully to ~/AppImages and the system menu.",
+    )
+    .to_string())
+}
+
+pub async fn uninstall_installed_app(lang: UiLanguage) -> Result<String, String> {
+    let exec_bin = prepare_setup_runner(lang)?;
+    let mut cmd = clean_command(&exec_bin);
+    cmd.arg("--uninstall").arg("Traductor PDF a HTML");
+    let out = cmd.output().await.map_err(|e| {
+        format!(
+            "{}: {e}",
+            t(
+                lang,
+                "Error ejecutando appimage-setup --uninstall",
+                "Failed to execute appimage-setup --uninstall"
+            )
         )
-        .to_string()
-    } else {
-        stdout
-    })
+    })?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() && detect_installed_app().is_some() {
+        return Err(format!(
+            "{}: {}",
+            t(lang, "Desinstalación falló", "Uninstall failed"),
+            if !stderr.is_empty() { stderr } else { stdout }
+        ));
+    }
+
+    Ok(t(
+        lang,
+        "Aplicación desinstalada del menú y de ~/AppImages.",
+        "Application uninstalled from the system menu and ~/AppImages.",
+    )
+    .to_string())
 }
 
 pub async fn check_github_release(
     repo: &str,
-    current_version: &str,
+    baseline_version: &str,
     lang: UiLanguage,
 ) -> Result<ReleaseInfo, String> {
     let slug = validate_repo_slug(repo, lang)?;
@@ -271,10 +462,9 @@ pub async fn check_github_release(
                 t(lang, "Error creando cliente HTTP", "HTTP client error")
             )
         })?;
-    let ua = format!("Traductor-PDF-a-HTML/{current_version}");
+    let ua = format!("Traductor-PDF-a-HTML/{baseline_version}");
     let token = github_token();
 
-    // 1. Try /releases/latest
     let latest_url = format!("https://api.github.com/repos/{slug}/releases/latest");
     let resp = build_gh_request(&http, &latest_url, &ua, token.as_deref())
         .send()
@@ -304,10 +494,9 @@ pub async fn check_github_release(
                 t(lang, "JSON inválido de GitHub", "Invalid JSON from GitHub")
             )
         })?;
-        return extract_release_info(&val, current_version, lang);
+        return extract_release_info(&val, baseline_version, lang);
     }
 
-    // 2. If 404, fall back to /releases?per_page=5 (supports pre-releases) and distinguish missing repo vs no releases
     if status == reqwest::StatusCode::NOT_FOUND {
         let list_url = format!("https://api.github.com/repos/{slug}/releases?per_page=5");
         if let Ok(r2) = build_gh_request(&http, &list_url, &ua, token.as_deref())
@@ -319,27 +508,26 @@ pub async fn check_github_release(
                     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&t2) {
                         for rel in &arr {
                             if !rel["draft"].as_bool().unwrap_or(false) {
-                                if let Ok(info) = extract_release_info(rel, current_version, lang) {
+                                if let Ok(info) =
+                                    extract_release_info(rel, baseline_version, lang)
+                                {
                                     return Ok(info);
                                 }
                             }
                         }
                         if !arr.is_empty() {
-                            return Err(format!(
-                                "{}",
-                                t(
-                                    lang,
-                                    "Hay releases en GitHub, pero ninguno adjunta un archivo .AppImage.",
-                                    "GitHub releases exist, but none attach an .AppImage file."
-                                )
-                            ));
+                            return Err(t(
+                                lang,
+                                "Hay releases en GitHub, pero ninguno adjunta un archivo .AppImage.",
+                                "GitHub releases exist, but none attach an .AppImage file.",
+                            )
+                            .to_string());
                         }
                     }
                 }
             }
         }
 
-        // Check whether the repository itself exists
         let repo_url = format!("https://api.github.com/repos/{slug}");
         if let Ok(r3) = build_gh_request(&http, &repo_url, &ua, token.as_deref())
             .send()
@@ -360,7 +548,11 @@ pub async fn check_github_release(
 
         return Err(format!(
             "{} {slug} {}",
-            t(lang, "No se encontró el repositorio público", "Public repository"),
+            t(
+                lang,
+                "No se encontró el repositorio público",
+                "Public repository"
+            ),
             t(
                 lang,
                 "en GitHub (no existe o es privado). Verifica el nombre o publica el proyecto.",
@@ -376,7 +568,7 @@ pub async fn check_github_release(
 }
 
 pub async fn download_and_install_release(
-    info: ReleaseInfo,
+    info: &ReleaseInfo,
     lang: UiLanguage,
 ) -> Result<String, String> {
     let http = Client::builder()
@@ -441,7 +633,6 @@ pub async fn download_and_install_release(
         )
     })?;
 
-    // Verify SHA-256 checksum if published alongside the release
     if let Some(sha_url) = &info.sha256_url {
         let mut sha_req = http
             .get(sha_url)
@@ -479,18 +670,50 @@ pub async fn download_and_install_release(
 
     let res = install_appimage_file(&dst_file, true, lang).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    res.map(|msg| {
+    res.map(|_| {
         format!(
-            "{} {} {}\n{msg}",
+            "{} {} {}",
             t(lang, "Actualizado a", "Updated to"),
             info.tag,
             t(
                 lang,
-                "correctamente. Reinicia la app para usar la nueva versión.",
-                "successfully. Restart the app to use the new version."
+                "(versión previa eliminada e instalada la nueva). Reinicia la app.",
+                "(previous version removed and new version installed). Restart the app."
             )
         )
     })
+}
+
+/// One-click update flow: checks GitHub Releases against installed/running version;
+/// if a newer release exists, downloads, verifies SHA-256, installs the new AppImage,
+/// and removes any previous installed version cleanly.
+pub async fn check_and_update_from_github(
+    repo: &str,
+    running_version: &str,
+    installed: Option<InstalledAppInfo>,
+    lang: UiLanguage,
+) -> Result<(ReleaseInfo, String), String> {
+    let baseline = match installed.as_ref().and_then(|i| i.version.as_deref()) {
+        Some(iv) if is_newer_version(running_version, iv) => iv,
+        Some(iv) => iv,
+        None => running_version,
+    };
+    let rel = check_github_release(repo, baseline, lang).await?;
+    let need_install = rel.is_newer || installed.is_none() && is_newer_version(&rel.tag, running_version);
+    if need_install {
+        let msg = download_and_install_release(&rel, lang).await?;
+        Ok((rel, msg))
+    } else {
+        let msg = format!(
+            "{} (v{baseline}).",
+            t(
+                lang,
+                "Ya tienes la última versión",
+                "You already have the latest version"
+            )
+        );
+        Ok((rel, msg))
+    }
 }
 
 #[cfg(test)]
@@ -499,26 +722,35 @@ mod tests {
 
     #[test]
     fn test_semver_comparison() {
-        assert!(is_newer_version("v1.5.1", "1.5.0"));
+        assert!(is_newer_version("v1.7.0", "1.6.5"));
         assert!(is_newer_version("v2.0.0", "1.9.9"));
-        assert!(!is_newer_version("v1.5.0", "1.5.0"));
-        assert!(!is_newer_version("1.4.9", "1.5.0"));
+        assert!(!is_newer_version("v1.7.0", "1.7.0"));
+        assert!(!is_newer_version("1.6.4", "1.6.5"));
     }
 
     #[test]
     fn test_validate_repo_slug() {
         assert_eq!(
             validate_repo_slug(
-                "https://github.com/avaloslucas/traductor-pdf-a-html.git",
+                "https://github.com/avaloslucas/traductor-pdfs-academicos.git",
                 UiLanguage::Es
             )
             .unwrap(),
-            "avaloslucas/traductor-pdf-a-html"
+            "avaloslucas/traductor-pdfs-academicos"
         );
         assert_eq!(
-            validate_repo_slug("avaloslucas/traductor-pdf-a-html", UiLanguage::En).unwrap(),
-            "avaloslucas/traductor-pdf-a-html"
+            validate_repo_slug("avaloslucas/traductor-pdfs-academicos", UiLanguage::En).unwrap(),
+            "avaloslucas/traductor-pdfs-academicos"
         );
         assert!(validate_repo_slug("invalid-repo", UiLanguage::En).is_err());
+    }
+
+    #[test]
+    fn test_extract_version_from_filename() {
+        assert_eq!(
+            extract_version_from_filename("Traductor_PDF_a_HTML-v1.6.5-x86_64.AppImage").as_deref(),
+            Some("1.6.5")
+        );
+        assert_eq!(extract_version_from_filename("app.AppImage"), None);
     }
 }

@@ -1,17 +1,18 @@
-# Traductor de PDFs Académicos — Motor HTML y GUI (v1.6.4)
+# Traductor de PDFs Académicos — Motor HTML y GUI (v1.7.0)
 
 Aplicación de escritorio en **Rust (`egui`/`eframe`)** empaquetada como `.AppImage` autocontenida (**Traductor PDF a HTML**) junto con la plantilla de carpeta y el motor Python/HTML/CSS/JS para **organizar, extraer, traducir (o convertir directamente sin IA), validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y 100% offline**.
 
-📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.6.4)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
+📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.7.0)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación GUI (`traductor-gui/`), la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
 
-## Novedades de la última versión (v1.6.4)
+## Novedades de la última versión (v1.7.0)
 
-- **Ventanas «Progreso» y «Acerca de» responsivas y redimensionables:**
-  - Eliminado el anclaje fijo y la expansión horizontal de `phases_grid` que hacía que la ventana de progreso sobrepasara los bordes de la pantalla y ocultara los tiradores de redimensionado (especialmente con zoom ≥110%).
-  - Ambas ventanas abren centradas dentro del viewport actual con `.constrain(true)`, `.resizable(true)` y `.max_size(...)` dinámico según pantalla y zoom.
-  - Fases en 3 columnas responsivas (`ui.columns(3)`), truncado seguro de títulos/logs largos y pie de ventana siempre visible al redimensionar. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Traducción automática del título del libro al español:** en modo *Traducir*, el título se traduce al español editorial (cacheado en `work/titulo_es.txt`) y se aplica al nombre sugerido del `.html`, la portada y el índice maestro.
+- **Gestión inteligente de instalación y actualizaciones en «Acerca de»:** detección automática del estado instalado en el menú y `~/AppImages/`, botón dinámico **Instalar / Desinstalar** y botón **Actualizar** en 1 clic con verificación **SHA-256**, escritura atómica de `.desktop` y limpieza automática de versiones anteriores.
+- **Optimización de velocidad (hasta 3×–6× más rápido en empaquetado):** preparación en paralelo (`tokio::join!`), caché inteligente de extracción PDF al reanudar (`work/.extract_sig.json`), fragmentos ampliados, pooling HTTP/2 (`tcp_nodelay`) y codificación WebP paralela multihilo en `_motor/scripts/empaquetar_unico.py`.
+- **Extracción y recorte universal de figuras (`_motor/scripts/extraer_libro.py`):** soporte ampliado para pies editoriales (`FIGURE 1-1`, `Fig. 1.1`, `Figura 1.1`, `Tabla`, `Cuadro`, `eFig.`, `Fig. S1`), figuras con pie por encima y marcadores automáticos `[[FIGURA: ...]]` para imágenes relevantes sin pie estándar.
+- **Limpieza de código y QA:** eliminado código muerto y ampliada la suite de pruebas unitarias. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## Estructura de la carpeta
 

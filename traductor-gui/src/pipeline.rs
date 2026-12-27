@@ -2,9 +2,9 @@ use crate::config::{AppConfig, CoverMode, ImageCompression, ProcessingMode, UiLa
 use crate::detect::DetectedBackend;
 use crate::i18n::t;
 use crate::llm::{
-    build_format_only_prompt, build_guidelines_prompt, build_translation_prompt,
-    strip_markdown_fences, CancelSignal, LlmClient, SYSTEM_PROMPT_FORMAT_ONLY,
-    SYSTEM_PROMPT_TRANSLATE,
+    build_format_only_prompt, build_guidelines_prompt, build_title_translation_prompt,
+    build_translation_prompt, clean_translated_title, strip_markdown_fences, CancelSignal,
+    LlmClient, SYSTEM_PROMPT_FORMAT_ONLY, SYSTEM_PROMPT_TITLE_ES, SYSTEM_PROMPT_TRANSLATE,
 };
 use crate::runtime::{parse_chapter_range, sanitize_filename, RuntimePaths};
 use serde::Deserialize;
@@ -15,35 +15,21 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
-#[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
-pub struct PdfChapterMeta {
-    pub chapter: u32,
-    pub title: String,
-    pub pdf_start: u32,
-    pub pdf_end: u32,
-}
+/// Bump whenever extraer_libro.py output format changes so stale caches auto-refresh.
+const EXTRACTOR_CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
 pub struct PdfInspectInfo {
-    pub pdf_path: String,
     pub num_pages: u32,
     pub title: String,
     pub author: String,
-    pub subject: String,
     pub num_chapters: usize,
-    pub chapters: Vec<PdfChapterMeta>,
     pub cover_preview: Option<CoverPreviewInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
 pub struct CoverPreviewInfo {
-    pub page: u32,
     pub file: String,
-    pub width_px: u32,
-    pub height_px: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -71,13 +57,11 @@ pub struct JobRequest {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct PipelineResult {
     pub temp_html_path: PathBuf,
     pub suggested_filename: String,
     pub size_mb: f64,
     pub chapters_done: usize,
-    pub work_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,18 +83,6 @@ impl PhaseId {
         PhaseId::Assemble,
         PhaseId::Package,
     ];
-
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            PhaseId::Extract => "Extracción",
-            PhaseId::Split => "Fragmentos",
-            PhaseId::Guidelines => "Guías",
-            PhaseId::Translate => "Traducción",
-            PhaseId::Assemble => "Validación",
-            PhaseId::Package => "Empaquetado",
-        }
-    }
 
     pub fn index(self) -> usize {
         match self {
@@ -157,6 +129,7 @@ pub enum PipelineEvent {
     Log(String),
     Stage { title: String, progress: f32 },
     PhaseUpdate { phase: PhaseId, status: PhaseStatus },
+    BookTitleResolved(String),
     UnitsPlan(Vec<UnitProgressInfo>),
     UnitUpdate {
         index: usize,
@@ -173,8 +146,6 @@ struct ChapterManifestSummary {
     chapter: u32,
     slug: String,
     title_en: String,
-    #[allow(dead_code)]
-    word_count_body_en: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,7 +163,6 @@ pub async fn inspect_pdf(
     let preview_dir = paths.cache_root.join("previews");
     std::fs::create_dir_all(&preview_dir)
         .map_err(|e| format!("No se pudo crear carpeta de vistas previas: {e}"))?;
-    // Reuse a fixed preview file path so temporary PNGs never accumulate on disk
     let preview_png = preview_dir.join("cover_preview_latest.png");
 
     let script = paths.scripts_dir.join("extraer_libro.py");
@@ -291,6 +261,44 @@ pub async fn run_pipeline(
     }
 }
 
+async fn resolve_spanish_book_title(
+    llm: &LlmClient,
+    work_dir: &Path,
+    raw_title: &str,
+    resume: bool,
+    lang: UiLanguage,
+    cancel: &CancelSignal,
+    tx: &mpsc::UnboundedSender<PipelineEvent>,
+) -> String {
+    let title_cache = work_dir.join("work/titulo_es.txt");
+    if resume {
+        if let Ok(cached) = std::fs::read_to_string(&title_cache) {
+            let clean = clean_translated_title(&cached, raw_title);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    let prompt = build_title_translation_prompt(raw_title);
+    match llm
+        .complete(SYSTEM_PROMPT_TITLE_ES, &prompt, false, cancel)
+        .await
+    {
+        Ok(reply) => {
+            let translated = clean_translated_title(&reply, raw_title);
+            let _ = std::fs::write(&title_cache, &translated);
+            if translated != raw_title {
+                let _ = tx.send(PipelineEvent::Log(format!(
+                    "{}: {raw_title} -> {translated}",
+                    t(lang, "Título traducido", "Translated title")
+                )));
+            }
+            translated
+        }
+        Err(_) => raw_title.to_string(),
+    }
+}
+
 async fn run_pipeline_inner(
     paths: RuntimePaths,
     req: JobRequest,
@@ -337,7 +345,6 @@ async fn run_pipeline_inner(
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 
-    // Create isolated work directories (original PDF is ONLY READ, never moved or deleted)
     for sub in [
         "guias",
         "work",
@@ -350,7 +357,6 @@ async fn run_pipeline_inner(
             .map_err(|e| format!("Error creando carpeta temporal {sub}: {e}"))?;
     }
 
-    // Copy master CSS & JS from _motor/plantilla
     std::fs::copy(
         paths.plantilla_dir.join("academico.css"),
         work_dir.join("salida_html/assets/css/academico.css"),
@@ -362,30 +368,9 @@ async fn run_pipeline_inner(
     )
     .map_err(|e| format!("No se pudo copiar app.js: {e}"))?;
 
-    // Write libro_meta.json
-    let meta = serde_json::json!({
-        "slug": work_dir.file_name().and_then(|s| s.to_str()).unwrap_or("libro"),
-        "titulo": req.book_title,
-        "titulo_archivo": req.book_title,
-        "subtitulo": req.book_subtitle,
-        "kicker": req.book_kicker,
-        "mostrar_ecg": req.show_ecg_line,
-        "tema_defecto": req.default_theme,
-        "modo_portada": req.cover_mode.as_cli_arg(),
-    });
-    std::fs::write(
-        work_dir.join("libro_meta.json"),
-        serde_json::to_string_pretty(&meta).unwrap_or_default(),
-    )
-    .map_err(|e| format!("Error escribiendo libro_meta.json: {e}"))?;
-
     let _ = tx.send(PipelineEvent::Log(format!(
         "PDF original (solo lectura): {}",
         req.pdf_path.display()
-    )));
-    let _ = tx.send(PipelineEvent::Log(format!(
-        "Directorio temporal: {}",
-        work_dir.display()
     )));
 
     let cover_dst = work_dir.join("salida_html/assets/img/portada.png");
@@ -393,60 +378,91 @@ async fn run_pipeline_inner(
         let _ = std::fs::remove_file(&cover_dst);
     }
 
-    // Stage 1: Extract PDF
+    // Stage 1: Extract PDF (reuses cached extraction when signature matches and resume is enabled)
     check_cancel()?;
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Extract,
         status: PhaseStatus::Active,
     });
-    let _ = tx.send(PipelineEvent::Stage {
-        title: t(
-            lang,
-            "Extrayendo texto, referencias y figuras...",
-            "Extracting text, references, and figures...",
-        )
-        .to_string(),
-        progress: 0.08,
-    });
 
-    let mut extract_args = vec![
-        "--base-dir".to_string(),
-        base_str.clone(),
-        "--pdf".to_string(),
-        req.pdf_path.to_string_lossy().to_string(),
-        "--dpi".to_string(),
-        req.dpi.to_string(),
-    ];
+    let extract_sig_path = work_dir.join("work/.extract_sig.json");
+    let extract_sig = serde_json::json!({
+        "v": EXTRACTOR_CACHE_VERSION,
+        "dpi": req.dpi,
+        "chapters": &selected_chapters,
+        "cover_mode": req.cover_mode.as_cli_arg(),
+        "cover_page": req.cover_page,
+        "custom_cover": req.custom_cover_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+    })
+    .to_string();
 
-    if req.cover_mode == CoverMode::PdfImage {
-        if let Some(custom) = &req.custom_cover_path {
-            let img = image::open(custom)
-                .map_err(|e| format!("No se pudo abrir la imagen de portada personalizada: {e}"))?;
-            img.save(&cover_dst)
-                .map_err(|e| format!("No se pudo guardar portada.png: {e}"))?;
-            let _ = tx.send(PipelineEvent::Log(format!(
-                "Portada personalizada copiada desde {}",
-                custom.display()
-            )));
-        } else {
-            extract_args.push("--extract-cover".to_string());
-            extract_args.push("--cover-page".to_string());
-            extract_args.push(req.cover_page.to_string());
+    let manifest_path = work_dir.join("work/libro_manifest.json");
+    let can_reuse_extract = req.resume_existing
+        && manifest_path.is_file()
+        && std::fs::read_to_string(&extract_sig_path)
+            .map(|s| s == extract_sig)
+            .unwrap_or(false)
+        && (req.cover_mode != CoverMode::PdfImage || cover_dst.is_file());
+
+    if can_reuse_extract {
+        let _ = tx.send(PipelineEvent::Log(
+            t(
+                lang,
+                "Extracción PDF previa válida: reutilizando figuras y textos cacheados.",
+                "Valid cached PDF extraction found: reusing figures and text.",
+            )
+            .to_string(),
+        ));
+        let _ = tx.send(PipelineEvent::Stage {
+            title: t(lang, "Reutilizando extracción PDF...", "Reusing PDF extraction...").to_string(),
+            progress: 0.12,
+        });
+    } else {
+        let _ = tx.send(PipelineEvent::Stage {
+            title: t(
+                lang,
+                "Extrayendo texto, referencias y figuras...",
+                "Extracting text, references, and figures...",
+            )
+            .to_string(),
+            progress: 0.08,
+        });
+
+        let mut extract_args = vec![
+            "--base-dir".to_string(),
+            base_str.clone(),
+            "--pdf".to_string(),
+            req.pdf_path.to_string_lossy().to_string(),
+            "--dpi".to_string(),
+            req.dpi.to_string(),
+        ];
+
+        if req.cover_mode == CoverMode::PdfImage {
+            if let Some(custom) = &req.custom_cover_path {
+                let img = image::open(custom)
+                    .map_err(|e| format!("No se pudo abrir la imagen de portada personalizada: {e}"))?;
+                img.save(&cover_dst)
+                    .map_err(|e| format!("No se pudo guardar portada.png: {e}"))?;
+            } else {
+                extract_args.push("--extract-cover".to_string());
+                extract_args.push("--cover-page".to_string());
+                extract_args.push(req.cover_page.to_string());
+            }
         }
+
+        for c in &selected_chapters {
+            extract_args.push(c.to_string());
+        }
+        run_python(&paths, "extraer_libro.py", &extract_args, &cancel, &tx).await?;
+        let _ = std::fs::write(&extract_sig_path, &extract_sig);
     }
 
-    for c in &selected_chapters {
-        extract_args.push(c.to_string());
-    }
-    run_python(&paths, "extraer_libro.py", &extract_args, &cancel, &tx).await?;
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Extract,
         status: PhaseStatus::Done,
     });
     check_cancel()?;
 
-    // Read manifest
-    let manifest_path = work_dir.join("work/libro_manifest.json");
     let manifest_txt = std::fs::read_to_string(&manifest_path)
         .map_err(|e| format!("No se pudo leer libro_manifest.json: {e}"))?;
     let chapters: Vec<ChapterManifestSummary> = serde_json::from_str(&manifest_txt)
@@ -457,10 +473,10 @@ async fn run_pipeline_inner(
         );
     }
 
+    let mut effective_book_title = req.book_title.clone();
     let mut chunked_chapters: Vec<u32> = Vec::new();
 
     if !mode.uses_ai() {
-        // Direct offline PDF -> HTML conversion without AI
         let _ = tx.send(PipelineEvent::PhaseUpdate {
             phase: PhaseId::Split,
             status: PhaseStatus::Skipped,
@@ -508,15 +524,16 @@ async fn run_pipeline_inner(
                 "--base-dir".to_string(),
                 base_str.clone(),
                 "--titulo".to_string(),
-                req.book_title.clone(),
+                effective_book_title.clone(),
                 "--lang".to_string(),
                 lang.code().to_string(),
                 ch.chapter.to_string(),
             ];
             run_python(&paths, "convertir_directo.py", &conv_args, &cancel, &tx).await?;
-            let art_len = std::fs::metadata(work_dir.join("work").join(&ch.slug).join("article.html"))
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let art_len =
+                std::fs::metadata(work_dir.join("work").join(&ch.slug).join("article.html"))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
             let _ = tx.send(PipelineEvent::UnitUpdate {
                 index: idx,
                 status: UnitStatus::Done,
@@ -531,54 +548,78 @@ async fn run_pipeline_inner(
     } else {
         let llm = llm.expect("LlmClient required for AI modes");
 
-        // Stage 2: Split long chapters into LLM/CLI-safe chunks (~6k target, >9k split)
+        // Stages 2 & 3 in PARALLEL: chunk long chapters (7500/10500 words) + translate book title + compile guidelines
         let _ = tx.send(PipelineEvent::PhaseUpdate {
             phase: PhaseId::Split,
             status: PhaseStatus::Active,
         });
-        let _ = tx.send(PipelineEvent::Stage {
-            title: t(
-                lang,
-                "Preparando fragmentos de capítulos largos...",
-                "Chunking long chapters...",
-            )
-            .to_string(),
-            progress: 0.14,
-        });
-        let mut split_args = vec![
-            "--base-dir".to_string(),
-            base_str.clone(),
-            "--target-words".to_string(),
-            "6000".to_string(),
-            "--max-words".to_string(),
-            "9000".to_string(),
-        ];
-        for c in &chapters {
-            split_args.push(c.chapter.to_string());
-        }
-        run_python(&paths, "dividir_fuente.py", &split_args, &cancel, &tx).await?;
-        let _ = tx.send(PipelineEvent::PhaseUpdate {
-            phase: PhaseId::Split,
-            status: PhaseStatus::Done,
-        });
-        check_cancel()?;
-
-        // Stage 3: Clinical guidelines (optional)
-        let guidelines_file = work_dir.join("guias/guias_actualizadas.md");
-        let guidelines_md: Option<String> = if req.include_guidelines {
+        if req.include_guidelines {
             let _ = tx.send(PipelineEvent::PhaseUpdate {
                 phase: PhaseId::Guidelines,
                 status: PhaseStatus::Active,
             });
-            let _ = tx.send(PipelineEvent::Stage {
-                title: t(
-                    lang,
-                    "Compilando guías clínicas vigentes...",
-                    "Compiling current clinical guidelines...",
-                )
-                .to_string(),
-                progress: 0.18,
+        } else {
+            let _ = tx.send(PipelineEvent::PhaseUpdate {
+                phase: PhaseId::Guidelines,
+                status: PhaseStatus::Skipped,
             });
+        }
+        let _ = tx.send(PipelineEvent::Stage {
+            title: t(
+                lang,
+                "Preparando fragmentos, título y guías en paralelo...",
+                "Preparing chunks, title, and guidelines in parallel...",
+            )
+            .to_string(),
+            progress: 0.16,
+        });
+
+        let mut split_args = vec![
+            "--base-dir".to_string(),
+            base_str.clone(),
+            "--target-words".to_string(),
+            "7500".to_string(),
+            "--max-words".to_string(),
+            "10500".to_string(),
+        ];
+        for c in &chapters {
+            split_args.push(c.chapter.to_string());
+        }
+
+        let split_fut = async {
+            let res = run_python(&paths, "dividir_fuente.py", &split_args, &cancel, &tx).await;
+            if res.is_ok() {
+                let _ = tx.send(PipelineEvent::PhaseUpdate {
+                    phase: PhaseId::Split,
+                    status: PhaseStatus::Done,
+                });
+            }
+            res
+        };
+
+        let title_fut = async {
+            if mode == ProcessingMode::TranslateEs {
+                resolve_spanish_book_title(
+                    &llm,
+                    &work_dir,
+                    &req.book_title,
+                    req.resume_existing,
+                    lang,
+                    &cancel,
+                    &tx,
+                )
+                .await
+            } else {
+                req.book_title.clone()
+            }
+        };
+
+        let guidelines_file = work_dir.join("guias/guias_actualizadas.md");
+        let chapter_titles: Vec<String> = chapters.iter().map(|c| c.title_en.clone()).collect();
+        let guias_fut = async {
+            if !req.include_guidelines {
+                return Ok::<Option<String>, String>(None);
+            }
             let cached_guias = if req.resume_existing && guidelines_file.exists() {
                 std::fs::read_to_string(&guidelines_file)
                     .ok()
@@ -590,11 +631,6 @@ async fn run_pipeline_inner(
                 let content = std::fs::read_to_string(custom_g)
                     .map_err(|e| format!("Error leyendo archivo de guías: {e}"))?;
                 let _ = std::fs::write(&guidelines_file, &content);
-                let _ = tx.send(PipelineEvent::Log(format!(
-                    "{}: {}",
-                    t(lang, "Guías clínicas cargadas desde", "Clinical guidelines loaded from"),
-                    custom_g.display()
-                )));
                 Some(content)
             } else if let Some(content) = cached_guias {
                 let _ = tx.send(PipelineEvent::Log(
@@ -607,16 +643,7 @@ async fn run_pipeline_inner(
                 ));
                 Some(content)
             } else {
-                let titles: Vec<String> = chapters.iter().map(|c| c.title_en.clone()).collect();
-                let prompt = build_guidelines_prompt(&req.book_title, &titles);
-                let _ = tx.send(PipelineEvent::Log(
-                    t(
-                        lang,
-                        "Consultando guías clínicas vigentes...",
-                        "Querying current clinical guidelines...",
-                    )
-                    .to_string(),
-                ));
+                let prompt = build_guidelines_prompt(&req.book_title, &chapter_titles);
                 match llm
                     .complete(
                         "Eres un especialista en medicina basada en la evidencia. Compila solo guías y recomendaciones reales y verificables.",
@@ -655,18 +682,18 @@ async fn run_pipeline_inner(
                 phase: PhaseId::Guidelines,
                 status: PhaseStatus::Done,
             });
-            loaded
-        } else {
-            let _ = tx.send(PipelineEvent::PhaseUpdate {
-                phase: PhaseId::Guidelines,
-                status: PhaseStatus::Skipped,
-            });
-            None
+            Ok(loaded)
         };
 
+        let (split_res, resolved_title, guias_res) = tokio::join!(split_fut, title_fut, guias_fut);
+        split_res?;
+        let guidelines_md = guias_res?;
+        effective_book_title = resolved_title;
+        let _ = tx.send(PipelineEvent::BookTitleResolved(
+            effective_book_title.clone(),
+        ));
         check_cancel()?;
 
-        // Build AI work queue
         struct UnitTask {
             index: usize,
             cap: u32,
@@ -742,8 +769,9 @@ async fn run_pipeline_inner(
             title: format!("{verb} (0/{total_units})..."),
             progress: 0.20,
         });
+        // Optimized concurrency: up to 3 parallel workers for CLI tools, up to 8 for HTTP APIs
         let eff_concurrency = if llm.is_active_cli() {
-            req.concurrency.clamp(1, 2)
+            req.concurrency.clamp(1, 3)
         } else {
             req.concurrency.clamp(1, 8)
         };
@@ -757,7 +785,7 @@ async fn run_pipeline_inner(
             let cancel = cancel.clone();
             let tx = tx.clone();
             let done_counter = done_counter.clone();
-            let book_title = req.book_title.clone();
+            let book_title = effective_book_title.clone();
             let guias_arc = guidelines_md.clone();
             let include_guias = req.include_guidelines;
             let resume = req.resume_existing;
@@ -780,13 +808,6 @@ async fn run_pipeline_inner(
                                 status: UnitStatus::Resumed,
                                 detail: format!("{:.1} KB", existing.len() as f64 / 1024.0),
                             });
-                            let _ = tx.send(PipelineEvent::Log(format!(
-                                "Cap. {:02} ({}/{}) {}",
-                                unit.cap,
-                                unit.part_idx,
-                                unit.total_parts,
-                                t(lang, "reutilizado.", "reused.")
-                            )));
                             let _ = tx.send(PipelineEvent::Stage {
                                 title: format!("{verb_owned} ({done}/{total_units})..."),
                                 progress: frac,
@@ -885,14 +906,6 @@ async fn run_pipeline_inner(
                     status: UnitStatus::Done,
                     detail: format!("{:.1} KB", clean_html.len() as f64 / 1024.0),
                 });
-                let _ = tx.send(PipelineEvent::Log(format!(
-                    "Cap. {:02} ({}/{}) {} ({} bytes).",
-                    unit.cap,
-                    unit.part_idx,
-                    unit.total_parts,
-                    t(lang, "completado", "completed"),
-                    clean_html.len()
-                )));
                 let _ = tx.send(PipelineEvent::Stage {
                     title: format!("{verb_owned} ({done}/{total_units})..."),
                     progress: frac,
@@ -901,7 +914,6 @@ async fn run_pipeline_inner(
             });
         }
 
-        // Drain JoinSet; on ANY error or cancellation, abort all remaining tasks immediately!
         let mut first_error: Option<String> = None;
         loop {
             tokio::select! {
@@ -944,6 +956,23 @@ async fn run_pipeline_inner(
         check_cancel()?;
     }
 
+    // Write final libro_meta.json with resolved (translated when TranslateEs) book title
+    let meta = serde_json::json!({
+        "slug": work_dir.file_name().and_then(|s| s.to_str()).unwrap_or("libro"),
+        "titulo": effective_book_title,
+        "titulo_archivo": effective_book_title,
+        "subtitulo": req.book_subtitle,
+        "kicker": req.book_kicker,
+        "mostrar_ecg": req.show_ecg_line,
+        "tema_defecto": req.default_theme,
+        "modo_portada": req.cover_mode.as_cli_arg(),
+    });
+    std::fs::write(
+        work_dir.join("libro_meta.json"),
+        serde_json::to_string_pretty(&meta).unwrap_or_default(),
+    )
+    .map_err(|e| format!("Error escribiendo libro_meta.json: {e}"))?;
+
     // Stage 4: Stitch chunked chapters + wrap ONLY the chapters from this run
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Assemble,
@@ -977,7 +1006,7 @@ async fn run_pipeline_inner(
         "--base-dir".to_string(),
         base_str.clone(),
         "--titulo".to_string(),
-        req.book_title.clone(),
+        effective_book_title.clone(),
         "--tema".to_string(),
         req.default_theme.clone(),
     ];
@@ -996,7 +1025,7 @@ async fn run_pipeline_inner(
     }
     check_cancel()?;
 
-    // Stage 5: Assemble master index.html with exact chapter list
+    // Stage 5: Assemble master index.html
     let _ = tx.send(PipelineEvent::Stage {
         title: t(
             lang,
@@ -1010,7 +1039,7 @@ async fn run_pipeline_inner(
         "--base-dir".to_string(),
         base_str.clone(),
         "--titulo".to_string(),
-        req.book_title.clone(),
+        effective_book_title.clone(),
         "--subtitulo".to_string(),
         req.book_subtitle.clone(),
         "--kicker".to_string(),
@@ -1034,7 +1063,7 @@ async fn run_pipeline_inner(
     });
     check_cancel()?;
 
-    // Stage 6: Package standalone single-file HTML
+    // Stage 6: Package standalone single-file HTML (parallel WebP)
     let _ = tx.send(PipelineEvent::PhaseUpdate {
         phase: PhaseId::Package,
         status: PhaseStatus::Active,
@@ -1082,7 +1111,7 @@ async fn run_pipeline_inner(
         .map(|m| m.len())
         .unwrap_or(0);
     let size_mb = bytes as f64 / (1024.0 * 1024.0);
-    let suggested_filename = sanitize_filename(&req.book_title);
+    let suggested_filename = sanitize_filename(&effective_book_title);
 
     let _ = tx.send(PipelineEvent::Stage {
         title: t(lang, "HTML listo para guardar", "HTML ready to save").to_string(),
@@ -1094,6 +1123,5 @@ async fn run_pipeline_inner(
         suggested_filename,
         size_mb,
         chapters_done: chapters.len(),
-        work_dir,
     })
 }

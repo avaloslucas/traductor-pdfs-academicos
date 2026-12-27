@@ -29,8 +29,14 @@ CUSTOM_FOOTER_Y = False
 DPI = 220
 SCALE = DPI / 72.0
 
-FIG_CAP_RE = re.compile(r"^(e?Fig\.|e?Figure)\s+(\d+(?:\.\d+)?)(?:\s|[:.]|[\u2003\u2002\xa0])", re.I)
-TBL_CAP_RE = re.compile(r"^TABLE\s+(\d+(?:\.\d+)?)(?:\s|[:.]|[\u2003\u2002\xa0])", re.I)
+FIG_CAP_RE = re.compile(
+    r"^(e?Fig(?:ure|ura)?\.?|Gr[aá]fico|Esquema)\s+([A-Za-z]?\d+(?:[.\-–—]\d+)*[A-Za-z]?)(?:\s|[:.)\]]|[\u2003\u2002\xa0]|$)",
+    re.I,
+)
+TBL_CAP_RE = re.compile(
+    r"^(?:Table|Tabla|Cuadro)\s+([A-Za-z]?\d+(?:[.\-–—]\d+)*[A-Za-z]?)(?:\s|[:.)\]]|[\u2003\u2002\xa0]|$)",
+    re.I,
+)
 PAGE_NUM_RE = re.compile(r"^\d{1,4}$")
 
 
@@ -42,10 +48,13 @@ def page_footer_y(page: fitz.Page) -> float:
 
 
 def fig_key(prefix: str, num: str):
-    is_efig = prefix.lower().startswith("e")
+    is_efig = prefix.lower().startswith("e") and not prefix.lower().startswith("esquema")
     tag = "efig" if is_efig else "fig"
-    label = f"eFig. {num}" if is_efig else f"Fig. {num}"
-    return is_efig, tag, label, f"{tag}_{num.replace('.', '_')}.png", f"{tag}-{num.replace('.', '-')}"
+    norm_num = re.sub(r"[–—]", "-", num.strip())
+    safe_file_num = re.sub(r"[^A-Za-z0-9]+", "_", norm_num).strip("_").lower()
+    safe_id_num = re.sub(r"[^A-Za-z0-9]+", "-", norm_num).strip("-").lower()
+    label = f"eFig. {norm_num}" if is_efig else f"Fig. {norm_num}"
+    return is_efig, tag, label, f"{tag}_{safe_file_num}.png", f"{tag}-{safe_id_num}"
 
 
 def norm_spaces(s: str) -> str:
@@ -506,6 +515,106 @@ def find_side_figure_bbox(page: fitz.Page, cap_bbox, all_caps_rects, text_blocks
     return None, "none", "NO_GRAPHIC_CONTENT"
 
 
+def find_below_figure_bbox(page: fitz.Page, cap_bbox, all_caps_rects, all_tbl_rects, text_blocks_raw):
+    """
+    Fallback for layouts where the caption (e.g. FIGURE 1-1 ...) sits ABOVE the figure.
+    """
+    pw, ph = page.rect.width, page.rect.height
+    footer_y = page_footer_y(page)
+    cx0, cy0, cx1, cy1 = cap_bbox
+    cap_w = cx1 - cx0
+    mid_x = pw / 2.0
+    spans_center = (cx0 < mid_x - 35) and (cx1 > mid_x + 35)
+    is_left_col = (cx1 <= mid_x + 15)
+    is_right_col = (cx0 >= mid_x - 15)
+
+    if spans_center or cap_w > 290:
+        band_x0, band_x1, col_mode = 18.0, pw - 18.0, "below_full"
+    elif is_left_col:
+        band_x0, band_x1, col_mode = 18.0, mid_x + 6.0, "below_left"
+    elif is_right_col:
+        band_x0, band_x1, col_mode = mid_x - 6.0, pw - 18.0, "below_right"
+    else:
+        band_x0, band_x1, col_mode = 18.0, pw - 18.0, "below_full"
+
+    def h_ov(ax0, ax1, bx0, bx1, min_ov=15.0):
+        return (min(ax1, bx1) - max(ax0, bx0)) > min_ov
+
+    y_ceil = footer_y
+    for cr in (all_caps_rects + all_tbl_rects):
+        if cr[1] > cy1 + 10 and h_ov(cr[0], cr[2], band_x0, band_x1, min_ov=25.0):
+            if cr[1] - 2.0 < y_ceil:
+                y_ceil = cr[1] - 2.0
+
+    for b in text_blocks_raw:
+        bx0, by0, bx1, by1, btxt, _, btype = b
+        if btype != 0 or by0 <= cy1 + 18.0 or by0 >= y_ceil:
+            continue
+        if not h_ov(bx0, bx1, band_x0, band_x1, min_ov=20.0):
+            continue
+        t = norm_spaces(btxt)
+        if FIG_CAP_RE.match(t) or TBL_CAP_RE.match(t):
+            continue
+        if is_body_prose_block(btxt, bx1 - bx0):
+            if by0 - cy1 >= 45.0:
+                y_ceil = min(y_ceil, by0 - 2.0)
+
+    imgs = []
+    for info in page.get_image_info(xrefs=False):
+        r = fitz.Rect(info["bbox"])
+        if r.width < 25 or r.height < 25:
+            continue
+        if r.y0 < cy1 - 8 or r.y1 > y_ceil + 6:
+            continue
+        if not h_ov(r.x0, r.x1, band_x0, band_x1):
+            continue
+        imgs.append(r)
+
+    draws = []
+    if not imgs:
+        for d in page.get_drawings():
+            r = d["rect"]
+            if r.y0 < cy1 - 4 or r.y1 > y_ceil:
+                continue
+            if r.width > 550 and r.height > 700:
+                continue
+            if r.height < 1.5 and r.width > 180:
+                continue
+            if h_ov(r.x0, r.x1, band_x0, band_x1, min_ov=2.0):
+                draws.append(r)
+
+    core = imgs if imgs else draws
+    if not core:
+        return None, col_mode, "NO_GRAPHIC_CONTENT"
+
+    union_r = fitz.Rect(core[0])
+    for r in core[1:]:
+        union_r.include_rect(r)
+
+    # Pull nearby vector labels inside [cy1, y_ceil]
+    for b in text_blocks_raw:
+        bx0, by0, bx1, by1, btxt, _, btype = b
+        if btype != 0 or by0 < cy1 + 1 or by1 > y_ceil:
+            continue
+        br = fitz.Rect(bx0, by0, bx1, by1)
+        t = norm_spaces(btxt)
+        if not t or FIG_CAP_RE.match(t) or TBL_CAP_RE.match(t) or is_body_prose_block(btxt, br.width):
+            continue
+        probe = fitz.Rect(union_r.x0 - 40, union_r.y0 - 22, union_r.x1 + 40, union_r.y1 + 22)
+        if br.intersects(probe):
+            union_r.include_rect(br)
+
+    clamp = fitz.Rect(
+        max(8.0, union_r.x0 - 8.0),
+        max(cy1 + 0.5, union_r.y0 - 6.0),
+        min(pw - 8.0, union_r.x1 + 8.0),
+        min(y_ceil, union_r.y1 + 6.0),
+    )
+    if clamp.width < 35 or clamp.height < 35:
+        return None, col_mode, "DEGENERATE_BBOX"
+    return clamp, col_mode, ("OK_BELOW" if imgs else "OK_BELOW_VECTOR")
+
+
 def find_next_page_figure_bbox(doc: fitz.Document, pno: int):
     """Fallback when Elsevier puts caption at bottom of page pno and full-page figure on pno+1."""
     if pno >= len(doc):
@@ -717,6 +826,12 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
                 if sb is not None:
                     bbox, col_mode, status = sb, sm, ss
 
+            # If still missing/tiny, try caption-ABOVE-figure layout (common in Wolters Kluwer/LWW/Springer)!
+            if bbox is None or bbox.height < 42.0 or bbox.width < 45.0:
+                bb, bm, bs = find_below_figure_bbox(page, cbbox, all_caps_rects, all_tbl_rects, raw_blocks)
+                if bb is not None:
+                    bbox, col_mode, status = bb, bm, bs
+
             # If still missing/tiny, try full-page figure on next page (e.g. Fig. 4.14 p.121 -> p.122)!
             if bbox is None or bbox.height < 42.0:
                 nb = find_next_page_figure_bbox(doc, pno)
@@ -764,35 +879,77 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
             figures.append(fig_entry)
             fig_by_label.setdefault(label, []).append(fig_entry)
 
-        # Check for orphan raster images not covered by any cropped figure rect (possible figure continued across page break)
+        # Check for orphan raster images not covered by any cropped figure rect (uncaptioned figures / non-standard captions)
+        # Cluster adjacent uncovered raster regions on the same page so multi-panel figures stay unified.
+        uncovered_rects = []
+        pw_p, ph_p = page.rect.width, page.rect.height
         for info in page.get_image_info(xrefs=False):
             r = fitz.Rect(info["bbox"])
-            if r.width < 40 or r.height < 40 or r.y0 < 15 or r.y1 > footer_y:
+            if r.width < 55 or r.height < 45 or r.y0 < 15 or r.y1 > footer_y:
                 continue
-            covered = any(r.intersects(fr) for fr in page_fig_rects)
-            if not covered:
-                # Save orphan image cleanly as backup for manual/QA check!
-                oid = f"orphan_p{pno}_{len(orphan_images)+1}.png"
-                opath = img_dir / oid
-                # expand slightly for nearby labels
-                oc = (fitz.Rect(max(12, r.x0 - 30), max(41, r.y0 - 20), min(page.rect.width - 12, r.x1 + 30), min(footer_y, r.y1 + 20))) & page.rect
-                pix = page.get_pixmap(clip=oc, dpi=DPI, alpha=False)
-                img = trim_whitespace(Image.frombytes("RGB", [pix.width, pix.height], pix.samples), pad=10)
-                img.save(opath, optimize=True)
-                orphan_images.append({
-                    "page": pno,
-                    "file": str(opath),
-                    "rel": f"../assets/img/{chap_slug}/{oid}",
-                    "bbox": [round(v, 1) for v in oc],
-                    "size_px": [img.width, img.height],
-                })
-                warnings.append(f"p.{pno}: imagen sin pie de foto en la misma página -> {oid} ({img.width}x{img.height}px)")
+            # Ignore full-page background/watermark masks
+            if r.width > pw_p * 0.96 and r.height > ph_p * 0.94:
+                continue
+            if not any(r.intersects(fr) for fr in page_fig_rects):
+                uncovered_rects.append(r)
+
+        orphan_clusters = []
+        for ur in sorted(uncovered_rects, key=lambda x: (x.y0, x.x0)):
+            merged = False
+            for idx_c, cl in enumerate(orphan_clusters):
+                if ur.intersects(fitz.Rect(cl.x0 - 24, cl.y0 - 24, cl.x1 + 24, cl.y1 + 24)):
+                    cl.include_rect(ur)
+                    merged = True
+                    break
+            if not merged:
+                orphan_clusters.append(fitz.Rect(ur))
+
+        page_orphan_entries = []
+        for cl in orphan_clusters:
+            if cl.width < 75 or cl.height < 55:
+                continue
+            oid = f"orphan_p{pno}_{len(orphan_images)+1}.png"
+            opath = img_dir / oid
+            oc = (fitz.Rect(max(10, cl.x0 - 22), max(41, cl.y0 - 16), min(pw_p - 10, cl.x1 + 22), min(footer_y, cl.y1 + 16))) & page.rect
+            pix = page.get_pixmap(clip=oc, dpi=DPI, alpha=False)
+            img = mask_header_footer(Image.frombytes("RGB", [pix.width, pix.height], pix.samples), oc, raw_blocks, footer_y=footer_y)
+            img = trim_whitespace(img, pad=10, bg_thresh=250)
+            if img.width < 120 or img.height < 80:
+                continue
+            img.save(opath, optimize=True)
+            rel_o = f"../assets/img/{chap_slug}/{oid}"
+            o_label = f"Fig. p.{pno}" if len(page_orphan_entries) == 0 else f"Fig. p.{pno}.{len(page_orphan_entries)+1}"
+            o_entry = {
+                "id": o_label,
+                "html_id": f"fig-p{pno}-{len(orphan_images)+1}",
+                "page": pno,
+                "col_mode": "orphan_auto",
+                "status": "OK_ORPHAN",
+                "caption_en": f"{o_label} (p. {pno})",
+                "image_rel": rel_o,
+                "image_file": str(opath),
+                "bbox": [round(v, 1) for v in oc],
+                "width_px": img.width,
+                "height_px": img.height,
+            }
+            orphan_images.append({
+                "page": pno,
+                "file": str(opath),
+                "rel": rel_o,
+                "bbox": [round(v, 1) for v in oc],
+                "size_px": [img.width, img.height],
+            })
+            figures.append(o_entry)
+            page_fig_rects.append(oc)
+            page_orphan_entries.append((oc.y0, o_entry))
+            warnings.append(f"p.{pno}: figura recortada automáticamente sin pie estándar -> {oid} ({img.width}x{img.height}px)")
 
         # Record tables
         for tid, tbbox, ttxt in tbl_caps:
+            safe_tid = re.sub(r"[^A-Za-z0-9]+", "-", tid.strip()).strip("-").lower()
             tables.append({
                 "id": tid,
-                "html_id": f"tabla-{tid.replace('.', '-')}",
+                "html_id": f"tabla-{safe_tid}",
                 "page": pno,
                 "caption_en": ttxt,
             })
@@ -802,9 +959,17 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
         target_list = ref_lines if in_references else body_lines
         target_list.append(f"\n[[PAGINA_PDF: {pno}]]")
 
+        # Interleave any auto-cropped orphan figures on this page at their approximate vertical position
+        pending_orphans = sorted(page_orphan_entries, key=lambda x: x[0])
+
         for it in ordered:
             clean = it["clean"]
             raw = it["raw"]
+
+            while not in_references and pending_orphans and pending_orphans[0][0] <= it["rect"].y0:
+                _, oe = pending_orphans.pop(0)
+                dims_o = f"{oe['width_px']}x{oe['height_px']}"
+                target_list.append(f"[[FIGURA: {oe['id']} | {oe['image_rel']} | {dims_o}]] {oe['caption_en']}")
 
             # Detect start of References section (supports 1-page chapters too)
             min_ref_page = p_start if p_start == p_end else (p_start + max(1, (p_end - p_start) // 2))
@@ -850,6 +1015,12 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
                 else:
                     target_list.append(clean)
                 word_count_body += len(clean.split())
+
+        # Flush any remaining auto-cropped figures at the end of this page
+        if not in_references:
+            for _, oe in pending_orphans:
+                dims_o = f"{oe['width_px']}x{oe['height_px']}"
+                target_list.append(f"[[FIGURA: {oe['id']} | {oe['image_rel']} | {dims_o}]] {oe['caption_en']}")
 
     source_path = work_dir / "source.txt"
     refs_path = work_dir / "references.txt"

@@ -248,6 +248,7 @@ install_appimage() {
     fi
   fi
 
+  local desktop_tmp="${desktop_file}.tmp.$$"
   {
     echo "[Desktop Entry]"
     echo "Type=Application"
@@ -262,9 +263,30 @@ install_appimage() {
     [[ -n "$wm_class" ]] && echo "StartupWMClass=$wm_class"
     [[ -n "$app_ver" ]] && echo "X-AppImage-Version=$app_ver"
     echo "X-AppImage-Setup-Path=$dest_appimage"
-  } > "$desktop_file"
+  } > "$desktop_tmp"
+  chmod 644 "$desktop_tmp"
+  mv -f "$desktop_tmp" "$desktop_file"
 
-  # Eliminar versión .AppImage anterior si cambió el nombre del archivo (ej. v1.4.0 -> v1.5.0)
+  [[ -f "$dest_appimage" && -f "$desktop_file" ]] || die "No se pudo verificar el lanzador instalado ($desktop_file)."
+
+  # Limpiar otros lanzadores .desktop obsoletos que apunten a versiones anteriores de la misma app
+  local app_prefix=""
+  if [[ "$base_file" =~ ^([A-Za-z0-9_]+)-v[0-9]+\.[0-9]+ ]]; then
+    app_prefix="${BASH_REMATCH[1]}-v"
+  fi
+  if [[ -n "$app_prefix" ]]; then
+    local stale_d
+    for stale_d in "$APPS_DIR"/*.desktop; do
+      [[ -f "$stale_d" ]] || continue
+      [[ "$(realpath -m "$stale_d")" == "$(realpath -m "$desktop_file")" ]] && continue
+      if grep -q "$app_prefix" "$stale_d" 2>/dev/null; then
+        rm -f "$stale_d"
+        info "Lanzador obsoleto eliminado: $(basename "$stale_d")"
+      fi
+    done
+  fi
+
+  # Eliminar versión .AppImage anterior si cambió el nombre del archivo (ej. v1.6.3 -> v1.6.4)
   if [[ -n "$old_exec" && "$old_exec" != "$dest_appimage" && -f "$old_exec" ]]; then
     local old_real
     old_real="$(realpath -m "$old_exec")"
@@ -272,6 +294,15 @@ install_appimage() {
       rm -f "$old_exec"
       info "Versión anterior eliminada: $(basename "$old_exec")"
     fi
+  fi
+  if [[ -n "$app_prefix" ]]; then
+    local old_app
+    for old_app in "$APPIMAGE_DIR/${app_prefix}"*.AppImage; do
+      [[ -f "$old_app" ]] || continue
+      [[ "$(realpath -m "$old_app")" == "$dst_real" ]] && continue
+      rm -f "$old_app"
+      info "Versión anterior eliminada: $(basename "$old_app")"
+    done
   fi
 
   refresh_desktop_caches
@@ -379,15 +410,41 @@ list_installed() {
 uninstall_app() {
   local target="${1:-}"
   [[ -n "$target" ]] || die "Indica el nombre de la aplicación a desinstalar (usa --list para verlas)."
-  local slug desktop_file app_path icon_path
+  local slug desktop_file app_path icon_path removed=0
   slug="$(slugify "$target")"
   desktop_file="$APPS_DIR/${DESKTOP_PREFIX}${slug}.desktop"
-  [[ -f "$desktop_file" ]] || die "No se encontró la entrada instalada: $desktop_file"
-  app_path="$(desktop_get_key "$desktop_file" "X-AppImage-Setup-Path" || true)"
-  icon_path="$(desktop_get_key "$desktop_file" "Icon" || true)"
-  rm -f "$desktop_file"
-  [[ -n "$app_path" && -f "$app_path" ]] && rm -f "$app_path"
-  [[ -n "$icon_path" && -f "$icon_path" ]] && rm -f "$icon_path"
+
+  if [[ -f "$desktop_file" ]]; then
+    app_path="$(desktop_get_key "$desktop_file" "X-AppImage-Setup-Path" || true)"
+    icon_path="$(desktop_get_key "$desktop_file" "Icon" || true)"
+    rm -f "$desktop_file"
+    [[ -n "$app_path" && -f "$app_path" ]] && rm -f "$app_path"
+    [[ -n "$icon_path" && -f "$icon_path" ]] && rm -f "$icon_path"
+    removed=1
+  fi
+
+  # Limpiar también lanzadores o versiones previas residuales de la misma app
+  local d f
+  for d in "$APPS_DIR"/${DESKTOP_PREFIX}*${slug}*.desktop; do
+    [[ -f "$d" ]] || continue
+    app_path="$(desktop_get_key "$d" "X-AppImage-Setup-Path" || true)"
+    icon_path="$(desktop_get_key "$d" "Icon" || true)"
+    rm -f "$d"
+    [[ -n "$app_path" && -f "$app_path" ]] && rm -f "$app_path"
+    [[ -n "$icon_path" && -f "$icon_path" ]] && rm -f "$icon_path"
+    removed=1
+  done
+  if [[ "$slug" == "traductor-pdf-a-html" ]]; then
+    for f in "$APPIMAGE_DIR"/Traductor_PDF_a_HTML-v*.AppImage; do
+      [[ -f "$f" ]] || continue
+      rm -f "$f"
+      removed=1
+    done
+  fi
+
+  if [[ "$removed" -eq 0 ]]; then
+    die "No se encontró la entrada instalada: $desktop_file"
+  fi
   refresh_desktop_caches
   info "Desinstalada: $target"
 }

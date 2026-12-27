@@ -30,9 +30,6 @@ impl RuntimePaths {
             exe_dir
                 .as_ref()
                 .map(|d| d.join("../share/traductor-pdf-a-html")),
-            exe_dir
-                .as_ref()
-                .map(|d| d.join("../share/traductor-medico")),
             std::env::current_dir().ok().map(|d| d.join("_motor")),
             std::env::current_dir()
                 .ok()

@@ -55,6 +55,8 @@ impl LlmClient {
         let http = Client::builder()
             .timeout(Duration::from_secs(600))
             .connect_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
             .build()
             .map_err(|e| format!("Error inicializando cliente HTTP: {e}"))?;
         Ok(Self {
@@ -411,7 +413,7 @@ impl LlmClient {
                     if !retryable || attempt == max_attempts {
                         break;
                     }
-                    let wait = Duration::from_secs(2u64.pow(attempt as u32));
+                    let wait = Duration::from_secs(1u64 << (attempt - 1).min(3));
                     tokio::select! {
                         _ = cancel.cancelled() => return Err("CANCELADO".to_string()),
                         _ = tokio::time::sleep(wait) => {}
@@ -1007,4 +1009,53 @@ pub fn build_format_only_prompt(
          {part_rules}{guias_block}\n\n\
          === SOURCE TEXT (DO NOT TRANSLATE — KEEP 100% VERBATIM IN ORIGINAL LANGUAGE) ===\n{source_text}"
     )
+}
+
+pub const SYSTEM_PROMPT_TITLE_ES: &str =
+    "Eres un editor científico hispanohablante. Traduce el título del libro/documento al español académico natural. \
+     Reglas: devuelve ÚNICAMENTE una sola línea con el título traducido, sin comillas, sin punto final, sin prefijos ni explicaciones. \
+     Conserva nombres propios de autores, epónimos y edición cuando formen parte del título. Si el título ya está en español, devuélvelo tal cual.";
+
+pub fn build_title_translation_prompt(raw_title: &str) -> String {
+    format!("Traduce al español este título de libro o documento:\n{raw_title}")
+}
+
+pub fn clean_translated_title(raw: &str, fallback: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty() && !l.starts_with("```"))
+        .unwrap_or("");
+    let stripped = first_line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '«' | '»' | '*' | '`' | ' '))
+        .trim_end_matches('.')
+        .trim();
+    if stripped.len() < 3
+        || stripped.len() > 200
+        || stripped.contains('<')
+        || stripped.contains('\n')
+    {
+        fallback.trim().to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clean_translated_title() {
+        assert_eq!(
+            clean_translated_title("\"Electrofisiología Cardíaca Clínica de Josephson.\"\n", "Fallback"),
+            "Electrofisiología Cardíaca Clínica de Josephson"
+        );
+        assert_eq!(
+            clean_translated_title("```text\nArritmología Clínica\n```", "Fallback"),
+            "Arritmología Clínica"
+        );
+        assert_eq!(clean_translated_title("", "Fallback"), "Fallback");
+        assert_eq!(clean_translated_title("<h1>Bad</h1>", "Fallback"), "Fallback");
+    }
 }
