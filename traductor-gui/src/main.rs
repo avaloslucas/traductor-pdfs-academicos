@@ -882,435 +882,535 @@ impl TraductorApp {
         let mut trigger_save = false;
         let mut trigger_cancel = false;
 
+        let screen = ctx.screen_rect();
+        let max_w = (screen.width() - 32.0).max(340.0);
+        let max_h = (screen.height() - 32.0).max(280.0);
+        let def_w = 640.0_f32.min(max_w);
+        let def_h = 470.0_f32.min(max_h);
+        let min_w = 400.0_f32.min(max_w);
+        let min_h = 280.0_f32.min(max_h);
+        let def_pos = egui::pos2(
+            (screen.center().x - def_w * 0.5).max(screen.left() + 16.0),
+            (screen.center().y - def_h * 0.5).max(screen.top() + 16.0),
+        );
+
         egui::Window::new(t(lang, "Progreso", "Progress"))
-            .id(egui::Id::new("progress_modal_win"))
+            .id(egui::Id::new("progress_modal_win_v2"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(700.0, 520.0))
-            .min_size(Vec2::new(500.0, 380.0))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .constrain(true)
+            .default_pos(def_pos)
+            .default_size(Vec2::new(def_w, def_h))
+            .min_size(Vec2::new(min_w, min_h))
+            .max_size(Vec2::new(max_w, max_h))
             .show(ctx, |ui| {
-                // Header: Title + Elapsed + ETA
-                ui.horizontal(|ui| {
-                    let title = if self.book_title.trim().is_empty() {
-                        t(lang, "Documento PDF", "PDF Document").to_string()
-                    } else {
-                        self.book_title.clone()
-                    };
-                    ui.label(RichText::new(title).strong().size(15.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let elapsed = self
-                            .finished_elapsed
-                            .or_else(|| self.started_at.map(|s| s.elapsed()))
-                            .unwrap_or_default();
-                        ui.label(
-                            RichText::new(Self::format_duration(elapsed))
-                                .monospace()
-                                .small()
-                                .color(ui_kit::TEXT_SECONDARY),
-                        );
+                let body_max_h = (ui.available_height() - 44.0).max(120.0);
 
-                        if self.running && !self.unit_progress.is_empty() {
-                            let fresh_done = self
-                                .unit_progress
-                                .iter()
-                                .filter(|u| u.status == UnitStatus::Done)
-                                .count();
-                            let remaining = self
-                                .unit_progress
-                                .iter()
-                                .filter(|u| {
-                                    matches!(u.status, UnitStatus::Pending | UnitStatus::Running)
-                                })
-                                .count();
-                            if fresh_done > 0 && remaining > 0 {
-                                if let Some(t_start) = self.translate_started_at {
-                                    let per_unit =
-                                        t_start.elapsed().as_secs_f64() / fresh_done as f64;
-                                    let eta = Duration::from_secs_f64(
-                                        (per_unit * remaining as f64).max(1.0),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "~{} {} ·",
-                                            Self::format_duration(eta),
-                                            t(lang, "rest.", "left")
-                                        ))
+                egui::ScrollArea::vertical()
+                    .id_salt("progress_body_scroll")
+                    .max_height(body_max_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Header: Title + Elapsed + ETA
+                        ui.horizontal(|ui| {
+                            let title = if self.book_title.trim().is_empty() {
+                                t(lang, "Documento PDF", "PDF Document").to_string()
+                            } else {
+                                self.book_title.clone()
+                            };
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let elapsed = self
+                                    .finished_elapsed
+                                    .or_else(|| self.started_at.map(|s| s.elapsed()))
+                                    .unwrap_or_default();
+                                ui.label(
+                                    RichText::new(Self::format_duration(elapsed))
                                         .monospace()
                                         .small()
-                                        .color(ui_kit::ACCENT),
-                                    );
-                                }
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                let pct = (self.progress * 100.0).clamp(0.0, 100.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&self.stage_title)
-                            .small()
-                            .color(ui_kit::TEXT_SECONDARY),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{pct:.0}%")).monospace().strong());
-                    });
-                });
-                ui.add_space(3.0);
-                let bar_color = if self.error_message.is_some() {
-                    ui_kit::ERR
-                } else if self.ready_result.is_some() {
-                    ui_kit::OK
-                } else {
-                    ui_kit::ACCENT
-                };
-                ui_kit::slim_progress_bar(ui, self.progress, bar_color, ui.available_width(), 7.0);
-
-                ui.add_space(10.0);
-
-                // 6-phase pill stepper (3x2)
-                egui::Frame::NONE
-                    .fill(ui_kit::BG_INPUT)
-                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        let col_w = ((ui.available_width() - 16.0) / 3.0).max(120.0);
-                        egui::Grid::new("phases_grid")
-                            .num_columns(3)
-                            .spacing([8.0, 6.0])
-                            .show(ui, |ui| {
-                                for (idx, phase) in PhaseId::ALL.iter().enumerate() {
-                                    let st = self.phase_states[phase.index()];
-                                    let lbl = phase_label(lang, *phase, job_mode);
-                                    let (bg, border) = if st == PhaseStatus::Active {
-                                        (
-                                            ui_kit::ACCENT_SOFT.gamma_multiply(0.55),
-                                            Stroke::new(1.0, ui_kit::ACCENT),
-                                        )
-                                    } else {
-                                        (Color32::TRANSPARENT, Stroke::NONE)
-                                    };
-                                    egui::Frame::NONE
-                                        .fill(bg)
-                                        .stroke(border)
-                                        .corner_radius(CornerRadius::same(5))
-                                        .inner_margin(Margin::symmetric(6, 3))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(col_w - 12.0);
-                                            ui.horizontal(|ui| match st {
-                                                PhaseStatus::Pending => {
-                                                    ui_kit::icon_pending_ring(ui);
-                                                    ui.label(
-                                                        RichText::new(lbl)
-                                                            .small()
-                                                            .color(ui_kit::TEXT_MUTED),
-                                                    );
-                                                }
-                                                PhaseStatus::Active => {
-                                                    ui.spinner();
-                                                    ui.label(
-                                                        RichText::new(lbl)
-                                                            .small()
-                                                            .strong()
-                                                            .color(Color32::WHITE),
-                                                    );
-                                                }
-                                                PhaseStatus::Done => {
-                                                    ui_kit::icon_check(ui, ui_kit::OK);
-                                                    ui.label(
-                                                        RichText::new(lbl)
-                                                            .small()
-                                                            .color(ui_kit::OK),
-                                                    );
-                                                }
-                                                PhaseStatus::Skipped => {
-                                                    ui_kit::icon_dash(ui, ui_kit::TEXT_MUTED);
-                                                    ui.label(
-                                                        RichText::new(lbl)
-                                                            .small()
-                                                            .color(ui_kit::TEXT_MUTED),
-                                                    );
-                                                }
-                                                PhaseStatus::Error => {
-                                                    ui_kit::icon_cross(ui, ui_kit::ERR);
-                                                    ui.label(
-                                                        RichText::new(lbl)
-                                                            .small()
-                                                            .color(ui_kit::ERR),
-                                                    );
-                                                }
-                                            });
-                                        });
-                                    if idx % 3 == 2 {
-                                        ui.end_row();
-                                    }
-                                }
-                            });
-                    });
-
-                ui.add_space(8.0);
-
-                if let Some(err) = &self.error_message {
-                    egui::Frame::NONE
-                        .fill(ui_kit::ERR_BG)
-                        .stroke(Stroke::new(1.0, ui_kit::ERR_BORDER))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::same(9))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui_kit::icon_cross(ui, ui_kit::ERR);
-                                ui.label(RichText::new(err).small().color(ui_kit::TEXT_PRIMARY));
-                            });
-                        });
-                    ui.add_space(8.0);
-                }
-
-                if let Some(res) = &self.ready_result {
-                    egui::Frame::NONE
-                        .fill(ui_kit::OK_BG)
-                        .stroke(Stroke::new(1.0, ui_kit::OK_BORDER))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::same(9))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui_kit::icon_check(ui, ui_kit::OK);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} · {:.1} MB · {} {}",
-                                        t(lang, "HTML generado", "HTML generated"),
-                                        res.size_mb,
-                                        res.chapters_done,
-                                        t(lang, "capítulos", "chapters")
-                                    ))
-                                    .strong()
-                                    .small()
-                                    .color(ui_kit::TEXT_PRIMARY),
+                                        .color(ui_kit::TEXT_SECONDARY),
                                 );
-                            });
-                            if let Some((ok, msg)) = &self.save_feedback {
-                                ui.label(
-                                    RichText::new(msg)
-                                        .small()
-                                        .color(if *ok { ui_kit::OK } else { ui_kit::WARN }),
-                                );
-                            }
-                        });
-                    ui.add_space(8.0);
-                }
 
-                // Scannable chapter list
-                let total_u = self.unit_progress.len();
-                let done_u = self
-                    .unit_progress
-                    .iter()
-                    .filter(|u| matches!(u.status, UnitStatus::Done | UnitStatus::Resumed))
-                    .count();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(t(lang, "Capítulos", "Chapters"))
-                            .strong()
-                            .small()
-                            .color(ui_kit::TEXT_SECONDARY),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if total_u > 0 {
-                            ui.label(
-                                RichText::new(format!("{done_u} / {total_u}"))
-                                    .monospace()
-                                    .small()
-                                    .color(ui_kit::TEXT_MUTED),
-                            );
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-
-                let running_word = match job_mode {
-                    ProcessingMode::TranslateEs => t(lang, "Traduciendo", "Translating"),
-                    ProcessingMode::DirectHtmlNoAi => t(lang, "Convirtiendo", "Converting"),
-                    ProcessingMode::FormatWithAiOriginal => t(lang, "Maquetando", "Formatting"),
-                };
-
-                egui::Frame::NONE
-                    .fill(ui_kit::BG_INPUT)
-                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("progress_units_scroll")
-                            .max_height(185.0)
-                            .show(ui, |ui| {
-                                if self.unit_progress.is_empty() {
-                                    ui.label(
-                                        RichText::new(t(
-                                            lang,
-                                            "Extrayendo estructura del PDF...",
-                                            "Extracting PDF structure...",
-                                        ))
-                                        .small()
-                                        .color(ui_kit::TEXT_MUTED),
-                                    );
-                                } else {
-                                    egui::Grid::new("units_table")
-                                        .num_columns(4)
-                                        .striped(true)
-                                        .spacing([10.0, 5.0])
-                                        .show(ui, |ui| {
-                                            for u in &self.unit_progress {
-                                                let cap_lbl = if u.total_parts > 1 {
-                                                    format!(
-                                                        "{:02}·{}/{}",
-                                                        u.cap, u.part, u.total_parts
-                                                    )
-                                                } else {
-                                                    format!("{:02}", u.cap)
-                                                };
-                                                ui.label(
-                                                    RichText::new(cap_lbl)
-                                                        .monospace()
-                                                        .small()
-                                                        .color(ui_kit::TEXT_MUTED),
-                                                );
-                                                let short_t: String =
-                                                    u.title_en.chars().take(40).collect();
-                                                ui.label(RichText::new(short_t).small())
-                                                    .on_hover_text(&u.title_en);
-                                                ui.horizontal(|ui| match u.status {
-                                                    UnitStatus::Pending => {
-                                                        ui_kit::icon_pending_ring(ui);
-                                                        ui.label(
-                                                            RichText::new(t(
-                                                                lang,
-                                                                "Pendiente",
-                                                                "Pending",
-                                                            ))
-                                                            .small()
-                                                            .color(ui_kit::TEXT_MUTED),
-                                                        );
-                                                    }
-                                                    UnitStatus::Running => {
-                                                        ui.spinner();
-                                                        ui.label(
-                                                            RichText::new(running_word)
-                                                                .small()
-                                                                .strong()
-                                                                .color(ui_kit::ACCENT),
-                                                        );
-                                                    }
-                                                    UnitStatus::Done => {
-                                                        ui_kit::icon_check(ui, ui_kit::OK);
-                                                        ui.label(
-                                                            RichText::new(t(
-                                                                lang, "Listo", "Done",
-                                                            ))
-                                                            .small()
-                                                            .color(ui_kit::OK),
-                                                        );
-                                                    }
-                                                    UnitStatus::Resumed => {
-                                                        ui_kit::icon_resumed(ui, ui_kit::TEAL);
-                                                        ui.label(
-                                                            RichText::new(t(
-                                                                lang,
-                                                                "Reanudado",
-                                                                "Resumed",
-                                                            ))
-                                                            .small()
-                                                            .color(ui_kit::TEAL),
-                                                        );
-                                                    }
-                                                    UnitStatus::Error => {
-                                                        ui_kit::icon_cross(ui, ui_kit::ERR);
-                                                        ui.label(
-                                                            RichText::new("Error")
-                                                                .small()
-                                                                .color(ui_kit::ERR),
-                                                        );
-                                                    }
-                                                });
-                                                ui.label(
-                                                    RichText::new(&u.detail)
-                                                        .small()
-                                                        .color(ui_kit::TEXT_MUTED),
-                                                );
-                                                ui.end_row();
-                                            }
-                                        });
-                                }
-                            });
-                    });
-
-                ui.add_space(6.0);
-
-                // Collapsible virtualized technical log
-                let log_header = format!(
-                    "{} ({})",
-                    t(lang, "Registro técnico", "Technical log"),
-                    self.logs.len()
-                );
-                egui::CollapsingHeader::new(
-                    RichText::new(log_header)
-                        .small()
-                        .color(ui_kit::TEXT_SECONDARY),
-                )
-                .id_salt("progress_log_collapse")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui_kit::ghost_button(
-                                ui,
-                                !self.logs.is_empty(),
-                                t(lang, "Copiar", "Copy"),
-                            )
-                            .clicked()
-                            {
-                                let joined: String = self
-                                    .logs
-                                    .iter()
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                ctx.copy_text(joined);
-                            }
-                        });
-                    });
-                    egui::Frame::NONE
-                        .fill(ui_kit::BG_INPUT)
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(6))
-                        .show(ui, |ui| {
-                            let total_rows = self.logs.len();
-                            egui::ScrollArea::vertical()
-                                .id_salt("progress_win_log")
-                                .max_height(120.0)
-                                .stick_to_bottom(true)
-                                .show_rows(ui, 15.0, total_rows, |ui, range| {
-                                    for idx in range {
-                                        if let Some(line) = self.logs.get(idx) {
+                                if self.running && !self.unit_progress.is_empty() {
+                                    let fresh_done = self
+                                        .unit_progress
+                                        .iter()
+                                        .filter(|u| u.status == UnitStatus::Done)
+                                        .count();
+                                    let remaining = self
+                                        .unit_progress
+                                        .iter()
+                                        .filter(|u| {
+                                            matches!(
+                                                u.status,
+                                                UnitStatus::Pending | UnitStatus::Running
+                                            )
+                                        })
+                                        .count();
+                                    if fresh_done > 0 && remaining > 0 {
+                                        if let Some(t_start) = self.translate_started_at {
+                                            let per_unit = t_start.elapsed().as_secs_f64()
+                                                / fresh_done as f64;
+                                            let eta = Duration::from_secs_f64(
+                                                (per_unit * remaining as f64).max(1.0),
+                                            );
                                             ui.label(
-                                                RichText::new(line)
-                                                    .monospace()
-                                                    .size(10.5)
-                                                    .color(ui_kit::TEXT_SECONDARY),
+                                                RichText::new(format!(
+                                                    "~{} {} ·",
+                                                    Self::format_duration(eta),
+                                                    t(lang, "rest.", "left")
+                                                ))
+                                                .monospace()
+                                                .small()
+                                                .color(ui_kit::ACCENT),
                                             );
                                         }
                                     }
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&title).strong().size(15.0),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&title);
+                                    },
+                                );
+                            });
+                        });
+
+                        ui.add_space(6.0);
+
+                        let pct = (self.progress * 100.0).clamp(0.0, 100.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{pct:.0}%")).monospace().strong());
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&self.stage_title)
+                                                    .small()
+                                                    .color(ui_kit::TEXT_SECONDARY),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&self.stage_title);
+                                    },
+                                );
+                            });
+                        });
+                        ui.add_space(3.0);
+                        let bar_color = if self.error_message.is_some() {
+                            ui_kit::ERR
+                        } else if self.ready_result.is_some() {
+                            ui_kit::OK
+                        } else {
+                            ui_kit::ACCENT
+                        };
+                        ui_kit::slim_progress_bar(
+                            ui,
+                            self.progress,
+                            bar_color,
+                            ui.available_width(),
+                            7.0,
+                        );
+
+                        ui.add_space(10.0);
+
+                        // 6-phase pill stepper (3x2 responsive columns — never expands window)
+                        egui::Frame::NONE
+                            .fill(ui_kit::BG_INPUT)
+                            .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                for row in 0..2 {
+                                    if row > 0 {
+                                        ui.add_space(4.0);
+                                    }
+                                    ui.columns(3, |cols| {
+                                        for col in 0..3 {
+                                            let phase = PhaseId::ALL[row * 3 + col];
+                                            let st = self.phase_states[phase.index()];
+                                            let lbl = phase_label(lang, phase, job_mode);
+                                            let (bg, border) = if st == PhaseStatus::Active {
+                                                (
+                                                    ui_kit::ACCENT_SOFT.gamma_multiply(0.55),
+                                                    Stroke::new(1.0, ui_kit::ACCENT),
+                                                )
+                                            } else {
+                                                (Color32::TRANSPARENT, Stroke::NONE)
+                                            };
+                                            egui::Frame::NONE
+                                                .fill(bg)
+                                                .stroke(border)
+                                                .corner_radius(CornerRadius::same(5))
+                                                .inner_margin(Margin::symmetric(6, 3))
+                                                .show(&mut cols[col], |ui| {
+                                                    ui.horizontal(|ui| match st {
+                                                        PhaseStatus::Pending => {
+                                                            ui_kit::icon_pending_ring(ui);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(lbl)
+                                                                        .small()
+                                                                        .color(ui_kit::TEXT_MUTED),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        }
+                                                        PhaseStatus::Active => {
+                                                            ui.spinner();
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(lbl)
+                                                                        .small()
+                                                                        .strong()
+                                                                        .color(Color32::WHITE),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        }
+                                                        PhaseStatus::Done => {
+                                                            ui_kit::icon_check(ui, ui_kit::OK);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(lbl)
+                                                                        .small()
+                                                                        .color(ui_kit::OK),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        }
+                                                        PhaseStatus::Skipped => {
+                                                            ui_kit::icon_dash(
+                                                                ui,
+                                                                ui_kit::TEXT_MUTED,
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(lbl)
+                                                                        .small()
+                                                                        .color(ui_kit::TEXT_MUTED),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        }
+                                                        PhaseStatus::Error => {
+                                                            ui_kit::icon_cross(ui, ui_kit::ERR);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(lbl)
+                                                                        .small()
+                                                                        .color(ui_kit::ERR),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                        }
+                                    });
+                                }
+                            });
+
+                        ui.add_space(8.0);
+
+                        if let Some(err) = &self.error_message {
+                            egui::Frame::NONE
+                                .fill(ui_kit::ERR_BG)
+                                .stroke(Stroke::new(1.0, ui_kit::ERR_BORDER))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(9))
+                                .show(ui, |ui| {
+                                    ui.horizontal_top(|ui| {
+                                        ui_kit::icon_cross(ui, ui_kit::ERR);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(err)
+                                                    .small()
+                                                    .color(ui_kit::TEXT_PRIMARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                            ui.add_space(8.0);
+                        }
+
+                        if let Some(res) = &self.ready_result {
+                            egui::Frame::NONE
+                                .fill(ui_kit::OK_BG)
+                                .stroke(Stroke::new(1.0, ui_kit::OK_BORDER))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(9))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui_kit::icon_check(ui, ui_kit::OK);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {:.1} MB · {} {}",
+                                                t(lang, "HTML generado", "HTML generated"),
+                                                res.size_mb,
+                                                res.chapters_done,
+                                                t(lang, "capítulos", "chapters")
+                                            ))
+                                            .strong()
+                                            .small()
+                                            .color(ui_kit::TEXT_PRIMARY),
+                                        );
+                                    });
+                                    if let Some((ok, msg)) = &self.save_feedback {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(msg).small().color(if *ok {
+                                                    ui_kit::OK
+                                                } else {
+                                                    ui_kit::WARN
+                                                }),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            ui.add_space(8.0);
+                        }
+
+                        // Scannable chapter list
+                        let total_u = self.unit_progress.len();
+                        let done_u = self
+                            .unit_progress
+                            .iter()
+                            .filter(|u| {
+                                matches!(u.status, UnitStatus::Done | UnitStatus::Resumed)
+                            })
+                            .count();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(t(lang, "Capítulos", "Chapters"))
+                                    .strong()
+                                    .small()
+                                    .color(ui_kit::TEXT_SECONDARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if total_u > 0 {
+                                    ui.label(
+                                        RichText::new(format!("{done_u} / {total_u}"))
+                                            .monospace()
+                                            .small()
+                                            .color(ui_kit::TEXT_MUTED),
+                                    );
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        let running_word = match job_mode {
+                            ProcessingMode::TranslateEs => t(lang, "Traduciendo", "Translating"),
+                            ProcessingMode::DirectHtmlNoAi => t(lang, "Convirtiendo", "Converting"),
+                            ProcessingMode::FormatWithAiOriginal => {
+                                t(lang, "Maquetando", "Formatting")
+                            }
+                        };
+
+                        let units_max_h = (body_max_h * 0.42).clamp(110.0, 260.0);
+                        egui::Frame::NONE
+                            .fill(ui_kit::BG_INPUT)
+                            .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("progress_units_scroll")
+                                    .max_height(units_max_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        if self.unit_progress.is_empty() {
+                                            ui.label(
+                                                RichText::new(t(
+                                                    lang,
+                                                    "Extrayendo estructura del PDF...",
+                                                    "Extracting PDF structure...",
+                                                ))
+                                                .small()
+                                                .color(ui_kit::TEXT_MUTED),
+                                            );
+                                        } else {
+                                            egui::Grid::new("units_table")
+                                                .num_columns(4)
+                                                .striped(true)
+                                                .spacing([10.0, 5.0])
+                                                .show(ui, |ui| {
+                                                    for u in &self.unit_progress {
+                                                        let cap_lbl = if u.total_parts > 1 {
+                                                            format!(
+                                                                "{:02}·{}/{}",
+                                                                u.cap, u.part, u.total_parts
+                                                            )
+                                                        } else {
+                                                            format!("{:02}", u.cap)
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(cap_lbl)
+                                                                .monospace()
+                                                                .small()
+                                                                .color(ui_kit::TEXT_MUTED),
+                                                        );
+                                                        let short_t: String =
+                                                            u.title_en.chars().take(34).collect();
+                                                        ui.label(RichText::new(short_t).small())
+                                                            .on_hover_text(&u.title_en);
+                                                        ui.horizontal(|ui| match u.status {
+                                                            UnitStatus::Pending => {
+                                                                ui_kit::icon_pending_ring(ui);
+                                                                ui.label(
+                                                                    RichText::new(t(
+                                                                        lang,
+                                                                        "Pendiente",
+                                                                        "Pending",
+                                                                    ))
+                                                                    .small()
+                                                                    .color(ui_kit::TEXT_MUTED),
+                                                                );
+                                                            }
+                                                            UnitStatus::Running => {
+                                                                ui.spinner();
+                                                                ui.label(
+                                                                    RichText::new(running_word)
+                                                                        .small()
+                                                                        .strong()
+                                                                        .color(ui_kit::ACCENT),
+                                                                );
+                                                            }
+                                                            UnitStatus::Done => {
+                                                                ui_kit::icon_check(ui, ui_kit::OK);
+                                                                ui.label(
+                                                                    RichText::new(t(
+                                                                        lang, "Listo", "Done",
+                                                                    ))
+                                                                    .small()
+                                                                    .color(ui_kit::OK),
+                                                                );
+                                                            }
+                                                            UnitStatus::Resumed => {
+                                                                ui_kit::icon_resumed(
+                                                                    ui,
+                                                                    ui_kit::TEAL,
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(t(
+                                                                        lang,
+                                                                        "Reanudado",
+                                                                        "Resumed",
+                                                                    ))
+                                                                    .small()
+                                                                    .color(ui_kit::TEAL),
+                                                                );
+                                                            }
+                                                            UnitStatus::Error => {
+                                                                ui_kit::icon_cross(ui, ui_kit::ERR);
+                                                                ui.label(
+                                                                    RichText::new("Error")
+                                                                        .small()
+                                                                        .color(ui_kit::ERR),
+                                                                );
+                                                            }
+                                                        });
+                                                        let short_d: String =
+                                                            u.detail.chars().take(24).collect();
+                                                        ui.label(
+                                                            RichText::new(short_d)
+                                                                .small()
+                                                                .color(ui_kit::TEXT_MUTED),
+                                                        )
+                                                        .on_hover_text(&u.detail);
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        }
+                                    });
+                            });
+
+                        ui.add_space(6.0);
+
+                        // Collapsible virtualized technical log
+                        let log_header = format!(
+                            "{} ({})",
+                            t(lang, "Registro técnico", "Technical log"),
+                            self.logs.len()
+                        );
+                        egui::CollapsingHeader::new(
+                            RichText::new(log_header)
+                                .small()
+                                .color(ui_kit::TEXT_SECONDARY),
+                        )
+                        .id_salt("progress_log_collapse")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui_kit::ghost_button(
+                                            ui,
+                                            !self.logs.is_empty(),
+                                            t(lang, "Copiar", "Copy"),
+                                        )
+                                        .clicked()
+                                        {
+                                            let joined: String = self
+                                                .logs
+                                                .iter()
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                            ctx.copy_text(joined);
+                                        }
+                                    },
+                                );
+                            });
+                            egui::Frame::NONE
+                                .fill(ui_kit::BG_INPUT)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    let total_rows = self.logs.len();
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("progress_win_log")
+                                        .max_height(120.0)
+                                        .auto_shrink([false, true])
+                                        .stick_to_bottom(true)
+                                        .show_rows(ui, 15.0, total_rows, |ui, range| {
+                                            for idx in range {
+                                                if let Some(line) = self.logs.get(idx) {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(line)
+                                                                .monospace()
+                                                                .size(10.5)
+                                                                .color(ui_kit::TEXT_SECONDARY),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(line);
+                                                }
+                                            }
+                                        });
                                 });
                         });
-                });
+                    });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(4.0);
 
-                // Window footer
+                // Window footer (always visible at bottom while resizing)
                 ui.horizontal(|ui| {
                     if self.running {
                         let lbl = if self.cancelling {
@@ -1333,14 +1433,22 @@ impl TraductorApp {
                             trigger_save = true;
                         }
                         if let Some(saved) = &self.saved_html_path {
-                            if ui_kit::secondary_button(ui, true, t(lang, "Abrir HTML", "Open HTML"))
-                                .clicked()
+                            if ui_kit::secondary_button(
+                                ui,
+                                true,
+                                t(lang, "Abrir HTML", "Open HTML"),
+                            )
+                            .clicked()
                             {
                                 let _ = open::that(saved);
                             }
                             if let Some(dir) = saved.parent() {
-                                if ui_kit::secondary_button(ui, true, t(lang, "Carpeta", "Folder"))
-                                    .clicked()
+                                if ui_kit::secondary_button(
+                                    ui,
+                                    true,
+                                    t(lang, "Carpeta", "Folder"),
+                                )
+                                .clicked()
                                 {
                                     let _ = open::that(dir);
                                 }
@@ -1376,13 +1484,26 @@ impl TraductorApp {
         let mut trigger_install_local = false;
         let mut trigger_download_update = false;
 
+        let screen = ctx.screen_rect();
+        let max_w = (screen.width() - 32.0).max(320.0);
+        let max_h = (screen.height() - 32.0).max(260.0);
+        let def_w = 470.0_f32.min(max_w);
+        let def_pos = egui::pos2(
+            (screen.center().x - def_w * 0.5).max(screen.left() + 16.0),
+            (screen.center().y - 190.0_f32.min(max_h * 0.45)).max(screen.top() + 16.0),
+        );
+
         egui::Window::new(t(lang, "Acerca de", "About"))
-            .id(egui::Id::new("about_modal_win"))
+            .id(egui::Id::new("about_modal_win_v2"))
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .default_width(470.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .resizable(true)
+            .constrain(true)
+            .vscroll(true)
+            .default_pos(def_pos)
+            .default_width(def_w)
+            .min_width(320.0_f32.min(max_w))
+            .max_size(Vec2::new(max_w, max_h))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(

@@ -1,5 +1,11 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.6.4 — 2026-12-26
+- **Ventanas «Progreso» y «Acerca de» responsivas y redimensionables**:
+  - Eliminado `.anchor(CENTER_CENTER)` y el bucle de expansión horizontal de `phases_grid` que hacía que la ventana de progreso sobrepasara los bordes de la pantalla y ocultara los tiradores de redimensionado (especialmente con zoom ≥110%).
+  - Ahora ambas ventanas abren centradas dentro del viewport actual con `.constrain(true)`, `.resizable(true)` y `.max_size(...)` dinámico según el tamaño de pantalla y zoom.
+  - Fases en 3 columnas responsivas (`ui.columns(3)`), truncado seguro de títulos/logs largos y pie de ventana siempre visible al redimensionar.
+
 ## v1.6.3 — 2026-12-26
 - **Corrección del icono en GNOME Dash (Wayland y X11)**:
   - `app_id` / `WM_CLASS` estable (`traductor-pdf-a-html`) configurado en `eframe::run_native` y `ViewportBuilder::with_app_id`.

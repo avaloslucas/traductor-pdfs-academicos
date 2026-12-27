@@ -1,18 +1,17 @@
-# Traductor de PDFs Académicos — Motor HTML y GUI (v1.6.3)
+# Traductor de PDFs Académicos — Motor HTML y GUI (v1.6.4)
 
 Aplicación de escritorio en **Rust (`egui`/`eframe`)** empaquetada como `.AppImage` autocontenida (**Traductor PDF a HTML**) junto con la plantilla de carpeta y el motor Python/HTML/CSS/JS para **organizar, extraer, traducir (o convertir directamente sin IA), validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y 100% offline**.
 
-📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.6.3)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
+📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.6.4)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación GUI (`traductor-gui/`), la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
 
-## Novedades de la última versión (v1.6.3)
+## Novedades de la última versión (v1.6.4)
 
-- **Corrección del icono en GNOME Dash (Wayland y X11):**
-  - Configurado `app_id` / `WM_CLASS` estable (`traductor-pdf-a-html`) en `eframe::run_native` y `ViewportBuilder::with_app_id`.
-  - Icono PNG 256×256 (`traductor-pdf-a-html.png`) embebido directamente en la ventana vía `ViewportBuilder::with_icon` e incluido en la `.AppImage` (`256x256/apps/` y `.DirIcon`).
-  - Añadido `StartupWMClass=traductor-pdf-a-html` en `assets/traductor-pdf-a-html.desktop` y en el `.desktop` generado por `appimage-setup`.
-  - `appimage-setup` prioriza ahora el icono exacto definido en `Icon=` del `.desktop` (y `.DirIcon`). Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Ventanas «Progreso» y «Acerca de» responsivas y redimensionables:**
+  - Eliminado el anclaje fijo y la expansión horizontal de `phases_grid` que hacía que la ventana de progreso sobrepasara los bordes de la pantalla y ocultara los tiradores de redimensionado (especialmente con zoom ≥110%).
+  - Ambas ventanas abren centradas dentro del viewport actual con `.constrain(true)`, `.resizable(true)` y `.max_size(...)` dinámico según pantalla y zoom.
+  - Fases en 3 columnas responsivas (`ui.columns(3)`), truncado seguro de títulos/logs largos y pie de ventana siempre visible al redimensionar. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## Estructura de la carpeta
 
