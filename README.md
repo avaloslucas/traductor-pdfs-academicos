@@ -15,15 +15,16 @@
 
 ---
 
-# Traductor PDF a HTML — Motor y App de Escritorio (v1.7.2)
+# Traductor PDF a HTML — Motor y App de Escritorio (v1.7.3)
 
 **Convertí y traducí libros o PDFs largos en un único archivo `.html` cómodo de leer, con figuras recortadas, tablas, buscador instantáneo y 12 temas visuales — 100 % offline.** Incluye aplicación gráfica autocontenida para Linux (`.AppImage`) en **Español e Inglés** y 3 modos de uso: **Traducir con IA**, **Solo HTML (100 % sin IA)** y **Maquetar con IA**.
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación (`traductor-gui/`), la plantilla editorial y el motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios archivos localmente.
 
-## ✨ Novedades de la última versión (v1.7.2)
+## ✨ Novedades de la última versión (v1.7.3)
 
-- **Ventanas «Progreso» y «Acerca de» impecables en cualquier pantalla o zoom (`70%–200%`):** eliminado el desborde vertical en `progress_body_scroll` (`auto_shrink([false, true])` + reserva exacta del pie), nuevo helper unificado `modal_window_bounds` con `.constrain_to(...)` y truncado adaptativo en la tabla de capítulos para redimensionar sin trabas. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Actualización totalmente automática con reinicio integrado:** al pulsar **Actualizar**, descarga y verifica ELF + **SHA-256**, instala la nueva `.AppImage` en `~/AppImages/` y en el menú, elimina cualquier versión `.AppImage`, icono o lanzador `.desktop` anterior y **reinicia automáticamente** la app en la nueva versión mediante una sesión desacoplada (`setsid`).
+- **Limpieza reforzada y protección en traducciones activas:** limpieza insensible a mayúsculas/guiones en `appimage-setup` + verificación defensiva en `updater.rs`, y bloqueo de **Actualizar / Desinstalar** mientras hay una traducción en curso. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## ¿Qué ofrece el HTML final que genera?
 
@@ -36,11 +37,11 @@
 
 ## Cómo usarlo en 3 pasos (App Linux `.AppImage`)
 
-1. Descargá `Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage` desde **[Último Release (v1.7.2)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
+1. Descargá `Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage` desde **[Último Release (v1.7.3)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
 2. Dale permiso de ejecución y abrila:
    ```bash
-   chmod +x Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage
-   ./Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage
+   chmod +x Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage
+   ./Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage
    ```
 3. Arrastrá tu PDF, elegí el modo (*Solo HTML*, *Traducir* o *Maquetar IA*) y el tema de lectura. Desde **Acerca de** podés integrarla al menú y mantenerla actualizada en 1 clic.
 

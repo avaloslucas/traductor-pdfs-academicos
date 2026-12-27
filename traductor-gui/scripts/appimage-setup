@@ -222,6 +222,7 @@ install_appimage() {
     real_icon="$(readlink -f "$src_icon" 2>/dev/null || echo "$src_icon")"
     ext="${real_icon##*.}"
     [[ "$ext" == "svg" || "$ext" == "png" ]] || ext="png"
+    rm -f "$ICONS_DIR/${slug}.svg" "$ICONS_DIR/${slug}.png"
     dest_icon="$ICONS_DIR/${slug}.${ext}"
     cp -f "$real_icon" "$dest_icon"
   fi
@@ -270,23 +271,25 @@ install_appimage() {
   [[ -f "$dest_appimage" && -f "$desktop_file" ]] || die "No se pudo verificar el lanzador instalado ($desktop_file)."
 
   # Limpiar otros lanzadores .desktop obsoletos que apunten a versiones anteriores de la misma app
-  local app_prefix=""
-  if [[ "$base_file" =~ ^([A-Za-z0-9_]+)-v[0-9]+\.[0-9]+ ]]; then
+  local app_prefix="" desktop_real
+  desktop_real="$(realpath -m "$desktop_file")"
+  if [[ "$base_file" =~ ^([A-Za-z0-9._-]+)-v[0-9]+\.[0-9]+ ]]; then
     app_prefix="${BASH_REMATCH[1]}-v"
   fi
-  if [[ -n "$app_prefix" ]]; then
-    local stale_d
-    for stale_d in "$APPS_DIR"/*.desktop; do
-      [[ -f "$stale_d" ]] || continue
-      [[ "$(realpath -m "$stale_d")" == "$(realpath -m "$desktop_file")" ]] && continue
-      if grep -q "$app_prefix" "$stale_d" 2>/dev/null; then
-        rm -f "$stale_d"
-        info "Lanzador obsoleto eliminado: $(basename "$stale_d")"
-      fi
-    done
-  fi
+  local stale_d
+  for stale_d in "$APPS_DIR"/*.desktop; do
+    [[ -f "$stale_d" ]] || continue
+    [[ "$(realpath -m "$stale_d")" == "$desktop_real" ]] && continue
+    if [[ -n "$app_prefix" ]] && grep -q "$app_prefix" "$stale_d" 2>/dev/null; then
+      rm -f "$stale_d"
+      info "Lanzador obsoleto eliminado: $(basename "$stale_d")"
+    elif [[ "$slug" == "traductor-pdf-a-html" ]] && grep -qiE "traductor[_ -]pdf[_ -]a[_ -]html" "$stale_d" 2>/dev/null; then
+      rm -f "$stale_d"
+      info "Lanzador obsoleto eliminado: $(basename "$stale_d")"
+    fi
+  done
 
-  # Eliminar versión .AppImage anterior si cambió el nombre del archivo (ej. v1.6.3 -> v1.6.4)
+  # Eliminar versión .AppImage anterior si cambió el nombre del archivo (ej. v1.7.2 -> v1.7.3)
   if [[ -n "$old_exec" && "$old_exec" != "$dest_appimage" && -f "$old_exec" ]]; then
     local old_real
     old_real="$(realpath -m "$old_exec")"
@@ -303,6 +306,13 @@ install_appimage() {
       rm -f "$old_app"
       info "Versión anterior eliminada: $(basename "$old_app")"
     done
+  fi
+  if [[ "$slug" == "traductor-pdf-a-html" ]]; then
+    while IFS= read -r -d '' old_app; do
+      [[ "$(realpath -m "$old_app")" == "$dst_real" ]] && continue
+      rm -f "$old_app"
+      info "Versión anterior eliminada: $(basename "$old_app")"
+    done < <(find "$APPIMAGE_DIR" -maxdepth 1 -type f -iname '*traductor*pdf*html*.appimage' -print0 2>/dev/null)
   fi
 
   refresh_desktop_caches
@@ -435,11 +445,10 @@ uninstall_app() {
     removed=1
   done
   if [[ "$slug" == "traductor-pdf-a-html" ]]; then
-    for f in "$APPIMAGE_DIR"/Traductor_PDF_a_HTML-v*.AppImage; do
-      [[ -f "$f" ]] || continue
+    while IFS= read -r -d '' f; do
       rm -f "$f"
       removed=1
-    done
+    done < <(find "$APPIMAGE_DIR" -maxdepth 1 -type f -iname '*traductor*pdf*html*.appimage' -print0 2>/dev/null)
   fi
 
   if [[ "$removed" -eq 0 ]]; then

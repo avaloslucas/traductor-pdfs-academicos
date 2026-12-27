@@ -23,7 +23,8 @@ use crate::pipeline::{
 use crate::runtime::RuntimePaths;
 use crate::updater::{
     check_and_update_from_github, current_appimage_path, detect_installed_app,
-    install_appimage_file, uninstall_installed_app, InstalledAppInfo, ReleaseInfo,
+    install_appimage_file, relaunch_appimage, uninstall_installed_app, InstalledAppInfo,
+    ReleaseInfo, UpdateOutcome,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2,
@@ -50,7 +51,7 @@ enum AsyncUiMsg {
     OllamaModels(Result<Vec<String>, String>),
     LmStudioModels(Result<Vec<String>, String>),
     AiDetected(DetectionReport),
-    UpdateFinished(Result<(ReleaseInfo, String), String>),
+    UpdateFinished(Result<UpdateOutcome, String>),
     AppImageActionDone(Result<String, String>),
 }
 
@@ -122,6 +123,7 @@ struct TraductorApp {
     updating_app: bool,
     latest_release: Option<ReleaseInfo>,
     updater_status: Option<(bool, String)>,
+    pending_exit_at: Option<Instant>,
 }
 
 impl TraductorApp {
@@ -202,6 +204,7 @@ impl TraductorApp {
             updating_app: false,
             latest_release: None,
             updater_status: None,
+            pending_exit_at: None,
         };
         if let Some(p) = initial_pdf {
             if p.is_file() {
@@ -595,9 +598,27 @@ impl TraductorApp {
                     self.updating_app = false;
                     self.installed_app = detect_installed_app();
                     match res {
-                        Ok((info, msg)) => {
-                            self.updater_status = Some((true, msg));
-                            self.latest_release = Some(info);
+                        Ok(outcome) => {
+                            self.latest_release = Some(outcome.release);
+                            if let Some(new_bin) = outcome.relaunch_path {
+                                self.cfg.save();
+                                match relaunch_appimage(&new_bin, lang) {
+                                    Ok(()) => {
+                                        self.updater_status = Some((true, outcome.message));
+                                        self.pending_exit_at =
+                                            Some(Instant::now() + Duration::from_millis(250));
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                    Err(e) => {
+                                        self.updater_status = Some((
+                                            false,
+                                            format!("{} — {e}", outcome.message),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                self.updater_status = Some((true, outcome.message));
+                            }
                         }
                         Err(e) => {
                             self.updater_status = Some((false, e));
@@ -1667,7 +1688,7 @@ impl TraductorApp {
                         });
 
                         ui.add_space(8.0);
-                        let busy = self.updating_app;
+                        let busy = self.updating_app || self.running;
                         let is_installed = self.installed_app.is_some();
                         ui.horizontal_wrapped(|ui| {
                             if is_installed {
@@ -1708,8 +1729,8 @@ impl TraductorApp {
                             )
                             .on_hover_text(t(
                                 lang,
-                                "Comprueba GitHub Releases; si hay nueva versión la instala y elimina la anterior",
-                                "Checks GitHub Releases; if a newer version exists, installs it and removes the previous one",
+                                "Comprueba GitHub Releases; si hay nueva versión borra la previa, instala la nueva y reinicia la app automáticamente",
+                                "Checks GitHub Releases; if a newer version exists, removes the previous one, installs the new version, and restarts automatically",
                             ))
                             .clicked()
                             {
@@ -1792,7 +1813,9 @@ impl TraductorApp {
                 self.updater_status = None;
                 let tx = self.ui_tx.clone();
                 self.rt.spawn(async move {
-                    let res = install_appimage_file(&app_path, false, lang).await;
+                    let res = install_appimage_file(&app_path, false, lang)
+                        .await
+                        .map(|(_, msg)| msg);
                     let _ = tx.send(AsyncUiMsg::AppImageActionDone(res));
                 });
             } else {
@@ -1840,6 +1863,12 @@ impl eframe::App for TraductorApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(deadline) = self.pending_exit_at {
+            if Instant::now() >= deadline {
+                std::process::exit(0);
+            }
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
         self.handle_zoom_shortcuts(ctx);
         self.flush_cfg_if_due();
         self.poll_async(ctx);

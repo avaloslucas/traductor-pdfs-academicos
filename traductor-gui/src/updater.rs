@@ -23,6 +23,27 @@ pub struct InstalledAppInfo {
     pub version: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct UpdateOutcome {
+    pub release: ReleaseInfo,
+    pub message: String,
+    pub relaunch_path: Option<PathBuf>,
+}
+
+fn appimage_install_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("APPIMAGE_DIR") {
+        let p = PathBuf::from(dir);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("AppImages"))
+}
+
+fn is_valid_elf_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[..4] == b"\x7fELF"
+}
+
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     let clean = raw.trim().trim_start_matches(['v', 'V']);
     let main = clean.split(['-', '+']).next().unwrap_or(clean);
@@ -348,7 +369,7 @@ pub async fn install_appimage_file(
     appimage_path: &Path,
     move_file: bool,
     lang: UiLanguage,
-) -> Result<String, String> {
+) -> Result<(PathBuf, String), String> {
     let exec_bin = prepare_setup_runner(lang)?;
     let mut cmd = clean_command(&exec_bin);
     cmd.arg("--install")
@@ -383,36 +404,41 @@ pub async fn install_appimage_file(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let appimage_dir = std::env::var_os("APPIMAGE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppImages"));
-        let xdg_data = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share"));
-        let installed_bin = appimage_dir.join(file_name);
-        let desktop_file =
-            xdg_data.join("applications/appimage-setup-traductor-pdf-a-html.desktop");
-        if !installed_bin.is_file() || !desktop_file.is_file() {
-            return Err(format!(
-                "{} ({} / {})",
-                t(
-                    lang,
-                    "appimage-setup terminó pero no se verificó la instalación en el menú",
-                    "appimage-setup exited but the menu installation could not be verified"
-                ),
-                installed_bin.display(),
-                desktop_file.display()
-            ));
+    let installed_bin = if let Some(appimage_dir) = appimage_install_dir() {
+        let bin = appimage_dir.join(file_name);
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let xdg_data = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/share"));
+            let desktop_file =
+                xdg_data.join("applications/appimage-setup-traductor-pdf-a-html.desktop");
+            if !bin.is_file() || !desktop_file.is_file() {
+                return Err(format!(
+                    "{} ({} / {})",
+                    t(
+                        lang,
+                        "appimage-setup terminó pero no se verificó la instalación en el menú",
+                        "appimage-setup exited but the menu installation could not be verified"
+                    ),
+                    bin.display(),
+                    desktop_file.display()
+                ));
+            }
         }
-    }
+        bin
+    } else {
+        appimage_path.to_path_buf()
+    };
 
-    Ok(t(
-        lang,
-        "Instalada correctamente en ~/AppImages y menú del sistema.",
-        "Installed successfully to ~/AppImages and the system menu.",
-    )
-    .to_string())
+    Ok((
+        installed_bin,
+        t(
+            lang,
+            "Instalada correctamente en ~/AppImages y menú del sistema.",
+            "Installed successfully to ~/AppImages and the system menu.",
+        )
+        .to_string(),
+    ))
 }
 
 pub async fn uninstall_installed_app(lang: UiLanguage) -> Result<String, String> {
@@ -567,10 +593,29 @@ pub async fn check_github_release(
     ))
 }
 
+fn remove_old_installed_appimage(old_path: &Path, new_path: &Path) {
+    let Some(install_dir) = appimage_install_dir() else {
+        return;
+    };
+    let Ok(old_canon) = std::fs::canonicalize(old_path) else {
+        return;
+    };
+    let Ok(new_canon) = std::fs::canonicalize(new_path) else {
+        return;
+    };
+    let Ok(dir_canon) = std::fs::canonicalize(&install_dir) else {
+        return;
+    };
+    if old_canon != new_canon && old_canon.starts_with(&dir_canon) {
+        let _ = std::fs::remove_file(&old_canon);
+    }
+}
+
 pub async fn download_and_install_release(
     info: &ReleaseInfo,
+    previous_installed: Option<&InstalledAppInfo>,
     lang: UiLanguage,
-) -> Result<String, String> {
+) -> Result<(PathBuf, String), String> {
     let http = Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
@@ -622,6 +667,15 @@ pub async fn download_and_install_release(
             t(lang, "Error leyendo descarga", "Error reading download")
         )
     })?;
+    if !is_valid_elf_bytes(&bytes) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(t(
+            lang,
+            "El archivo descargado no es una AppImage ejecutable válida.",
+            "The downloaded file is not a valid executable AppImage.",
+        )
+        .to_string());
+    }
     std::fs::write(&dst_file, &bytes).map_err(|e| {
         format!(
             "{}: {e}",
@@ -668,52 +722,172 @@ pub async fn download_and_install_release(
         }
     }
 
-    let res = install_appimage_file(&dst_file, true, lang).await;
+    let install_res = install_appimage_file(&dst_file, true, lang).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    res.map(|_| {
+    let (new_appimage, _) = install_res?;
+
+    // Defensive cleanup: ensure any previously installed AppImage in ~/AppImages is removed.
+    if let Some(prev) = previous_installed {
+        remove_old_installed_appimage(&prev.appimage_path, &new_appimage);
+    }
+    if let Some(running_app) = current_appimage_path() {
+        remove_old_installed_appimage(&running_app, &new_appimage);
+    }
+
+    Ok((
+        new_appimage,
         format!(
-            "{} {} {}",
+            "{} {}. {}",
             t(lang, "Actualizado a", "Updated to"),
             info.tag,
             t(
                 lang,
-                "(versión previa eliminada e instalada la nueva). Reinicia la app.",
-                "(previous version removed and new version installed). Restart the app."
+                "Reiniciando aplicación...",
+                "Restarting application..."
             )
-        )
-    })
+        ),
+    ))
+}
+
+/// Spawns the newly installed AppImage in a detached session with a clean
+/// environment after a short delay so the current process can exit and
+/// unmount its FUSE image cleanly before the new version opens.
+pub fn relaunch_appimage(appimage_path: &Path, lang: UiLanguage) -> Result<(), String> {
+    if !appimage_path.is_file() {
+        return Err(format!(
+            "{}: {}",
+            t(
+                lang,
+                "No se encontró la nueva AppImage para reiniciar",
+                "Could not find the new AppImage to restart"
+            ),
+            appimage_path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let _ = std::fs::set_permissions(appimage_path, std::fs::Permissions::from_mode(0o755));
+
+        let mut cmd = if let Some(setsid_bin) = crate::detect::find_binary("setsid") {
+            let mut c = std::process::Command::new(setsid_bin);
+            c.arg("/bin/sh")
+                .arg("-c")
+                .arg("sleep 0.4; exec \"$1\"")
+                .arg("relaunch")
+                .arg(appimage_path);
+            c
+        } else {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.arg("-c")
+                .arg("sleep 0.4; exec \"$1\"")
+                .arg("relaunch")
+                .arg(appimage_path);
+            c.process_group(0);
+            c
+        };
+
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
+            .env_remove("ARGV0")
+            .env_remove("OWD")
+            .env_remove("PYTHONHOME")
+            .env_remove("TRADUCTOR_PYTHON")
+            .env_remove("TRADUCTOR_MOTOR_DIR")
+            .env_remove("LD_LIBRARY_PATH");
+
+        cmd.spawn().map_err(|e| {
+            format!(
+                "{}: {e}",
+                t(
+                    lang,
+                    "No se pudo reiniciar automáticamente la nueva versión",
+                    "Failed to automatically restart into the new version"
+                )
+            )
+        })?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = lang;
+        std::process::Command::new(appimage_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 /// One-click update flow: checks GitHub Releases against installed/running version;
 /// if a newer release exists, downloads, verifies SHA-256, installs the new AppImage,
-/// and removes any previous installed version cleanly.
+/// removes any previous installed version cleanly, and returns the path to relaunch.
 pub async fn check_and_update_from_github(
     repo: &str,
     running_version: &str,
     installed: Option<InstalledAppInfo>,
     lang: UiLanguage,
-) -> Result<(ReleaseInfo, String), String> {
-    let baseline = installed
-        .as_ref()
-        .and_then(|i| i.version.as_deref())
-        .unwrap_or(running_version);
+) -> Result<UpdateOutcome, String> {
+    let installed_ver = installed.as_ref().and_then(|i| i.version.as_deref());
+    let baseline = installed_ver.unwrap_or(running_version);
     let rel = check_github_release(repo, baseline, lang).await?;
-    let need_install = rel.is_newer
-        || (installed.is_none() && is_newer_version(&rel.tag, running_version));
+    let need_install =
+        rel.is_newer || (installed.is_none() && is_newer_version(&rel.tag, running_version));
+
     if need_install {
-        let msg = download_and_install_release(&rel, lang).await?;
-        Ok((rel, msg))
-    } else {
-        let msg = format!(
-            "{} (v{baseline}).",
-            t(
-                lang,
-                "Ya tienes la última versión",
-                "You already have the latest version"
-            )
-        );
-        Ok((rel, msg))
+        let (new_path, message) =
+            download_and_install_release(&rel, installed.as_ref(), lang).await?;
+        return Ok(UpdateOutcome {
+            release: rel,
+            message,
+            relaunch_path: Some(new_path),
+        });
     }
+
+    if let Some(inst) = installed.as_ref() {
+        if let Some(ver) = inst.version.as_deref() {
+            if is_newer_version(ver, running_version) && inst.appimage_path.is_file() {
+                let message = format!(
+                    "{} (v{ver}). {}",
+                    t(
+                        lang,
+                        "La última versión ya está instalada",
+                        "The latest version is already installed"
+                    ),
+                    t(
+                        lang,
+                        "Reiniciando aplicación...",
+                        "Restarting application..."
+                    )
+                );
+                return Ok(UpdateOutcome {
+                    release: rel,
+                    message,
+                    relaunch_path: Some(inst.appimage_path.clone()),
+                });
+            }
+        }
+    }
+
+    let message = format!(
+        "{} (v{baseline}).",
+        t(
+            lang,
+            "Ya tienes la última versión",
+            "You already have the latest version"
+        )
+    );
+    Ok(UpdateOutcome {
+        release: rel,
+        message,
+        relaunch_path: None,
+    })
 }
 
 #[cfg(test)]
@@ -752,5 +926,48 @@ mod tests {
             Some("1.6.5")
         );
         assert_eq!(extract_version_from_filename("app.AppImage"), None);
+    }
+
+    #[test]
+    fn test_elf_magic_and_relaunch_validation() {
+        assert!(is_valid_elf_bytes(b"\x7fELF\x02\x01\x01\x00"));
+        assert!(!is_valid_elf_bytes(b"<!DOCTYPE html>"));
+        assert!(!is_valid_elf_bytes(b""));
+        assert!(relaunch_appimage(Path::new("/nonexistent/missing.AppImage"), UiLanguage::Es).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_relaunch_spawns_detached_with_clean_env() {
+        let tmp = std::env::temp_dir().join(format!(
+            "traductor-relaunch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script = tmp.join("dummy.AppImage");
+        let marker = tmp.join("ran.txt");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s' \"${{APPIMAGE:-CLEAN}}\" \"${{APPDIR:-CLEAN}}\" > \"{}\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+
+        relaunch_appimage(&script, UiLanguage::Es).unwrap();
+
+        let mut ok = false;
+        for _ in 0..30 {
+            if let Ok(txt) = std::fs::read_to_string(&marker) {
+                assert_eq!(txt, "CLEAN|CLEAN");
+                ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(ok, "Detached relaunch script did not execute within timeout");
     }
 }

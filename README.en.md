@@ -15,15 +15,16 @@
 
 ---
 
-# PDF to HTML Translator — Desktop App & Engine (v1.7.2)
+# PDF to HTML Translator — Desktop App & Engine (v1.7.3)
 
 **Turn long textbooks and academic PDFs into a single clean `.html` reader with cropped figures, structured tables, instant search, and 12 editorial themes — 100% offline.** Ships as a self-contained Linux `.AppImage` (bilingual **English & Spanish**) with 3 modes: **AI Translate**, **HTML Only (100% No-AI)**, and **AI Layout**.
 
 > **Important note:** This repository contains only the desktop GUI (`traductor-gui/`), editorial templates, and processing engine (`_motor/`). **No copyrighted books or PDFs are included.** Users process their own documents locally.
 
-## ✨ What's New in v1.7.2
+## ✨ What's New in v1.7.3
 
-- **Fixed vertical overflow & smooth resizing in Progress and About modals (70%–200% zoom):** removed the vertical auto-expansion loop in `progress_body_scroll` (`auto_shrink([false, true])` + exact footer reservation), introduced a unified `modal_window_bounds` helper with `.constrain_to(...)`, and added adaptive column truncation in the chapters table. Full history in [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Fully automatic 1-click update with seamless restart:** clicking **Update** downloads and verifies ELF + **SHA-256**, installs the new `.AppImage` into `~/AppImages/` and the desktop menu, cleanly removes any older `.AppImage`, icon, or `.desktop` launcher, and **automatically restarts** the app into the new version via a detached `setsid` session.
+- **Hardened cleanup & active-job protection:** case/separator-insensitive old-version cleanup in `appimage-setup`, defensive removal checks in `updater.rs`, and **Update / Uninstall** disabled while a translation is running. Full history in [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## What You Get in the Final HTML Reader
 
@@ -36,11 +37,11 @@
 
 ## Quick Start (Linux `.AppImage`)
 
-1. Download `Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage` from **[Latest Release (v1.7.2)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
+1. Download `Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage` from **[Latest Release (v1.7.3)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
 2. Make it executable and launch it:
    ```bash
-   chmod +x Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage
-   ./Traductor_PDF_a_HTML-v1.7.2-x86_64.AppImage
+   chmod +x Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage
+   ./Traductor_PDF_a_HTML-v1.7.3-x86_64.AppImage
    ```
 3. Drag in your PDF, pick a mode (*HTML Only*, *Translate*, or *AI Layout*) and a reading theme. Open **About** to install it to your desktop menu and check for updates in 1 click.
 

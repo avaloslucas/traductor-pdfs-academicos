@@ -1,5 +1,11 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.7.3 — 2026-12-27
+- **Actualización totalmente automática con reinicio integrado**:
+  - Al pulsar **Actualizar**, si hay una nueva versión en GitHub Releases (o ya existe una versión instalada más reciente que la ventana abierta), se descarga, verifica integridad ELF + SHA-256, instala la nueva `.AppImage` en `~/AppImages/` y el menú del sistema, elimina por completo cualquier versión `.AppImage`, icono o lanzador `.desktop` previo, y **reinicia automáticamente** la aplicación en la nueva versión mediante una sesión desacoplada (`setsid`) con entorno limpio.
+  - Limpieza reforzada tanto en `appimage-setup` (búsqueda insensible a mayúsculas/guiones para `Traductor*PDF*HTML*.AppImage` y `.desktop`/iconos previos) como en `updater.rs` (verificación defensiva de borrado de la `.AppImage` anterior en `~/AppImages/`).
+  - Deshabilitado **Actualizar / Desinstalar** mientras hay una traducción activa para evitar interrupciones.
+
 ## v1.7.2 — 2026-12-26
 - **Corrección de desborde vertical y redimensionado en «Progreso» y «Acerca de»**:
   - Eliminado el bucle de autoexpansión vertical en `progress_body_scroll` (`auto_shrink([false, true])` + reserva exacta de `64 px` para el pie de ventana) que hacía crecer la ventana de progreso hasta salirse por el borde inferior del monitor y ocultaba el tirador de redimensionado (especialmente con zoom ≥120%).
