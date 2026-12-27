@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Envoltorio rápido de Cargo para Traductor PDF a HTML:
+# - Mantiene target/ en caché externa (~/.cache/traductor-pdf-a-html-build/target) dejando limpio el repo
+# - Usa automáticamente el linker ultrarrápido mold (o lld) si está disponible
+# - Usa automáticamente sccache para cachear crates externos entre builds
+
+export PATH="$HOME/.local/bin:$PATH"
+EXT_CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/traductor-pdf-a-html-build"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$EXT_CACHE_ROOT/target}"
+mkdir -p "$CARGO_TARGET_DIR"
+
+if [[ -z "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}" ]]; then
+  if command -v ld.mold >/dev/null 2>&1 || command -v mold >/dev/null 2>&1; then
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+  elif command -v ld.lld >/dev/null 2>&1; then
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+  fi
+fi
+
+if [[ -z "${RUSTC_WRAPPER:-}" ]] && command -v sccache >/dev/null 2>&1; then
+  if sccache --show-stats >/dev/null 2>&1; then
+    export RUSTC_WRAPPER="$(command -v sccache)"
+  fi
+fi
+
+exec cargo "$@"

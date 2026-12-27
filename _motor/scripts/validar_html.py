@@ -23,7 +23,7 @@ def strip_tags(s: str) -> str:
     return unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", s))).strip()
 
 
-def validate_chapter(cnum: int):
+def validate_chapter(cnum: int, direct_mode: bool = False, no_guidelines: bool = False):
     slug = f"cap_{cnum:02d}"
     html_path = CAP_DIR / f"{slug}.html"
     manifest_path = WORK_DIR / slug / "manifest.json"
@@ -41,9 +41,9 @@ def validate_chapter(cnum: int):
         errors.append(f'Falta id="cap-{cnum:02d}" en <article>')
     if "<h1" not in html:
         errors.append("Falta <h1>")
-    if 'caja-indispensable' not in html or 'data-indispensable="true"' not in html:
+    if not direct_mode and ('caja-indispensable' not in html or 'data-indispensable="true"' not in html):
         errors.append("Falta caja de Puntos Indispensables")
-    if 'actualizacion-guias' not in html:
+    if not direct_mode and not no_guidelines and 'actualizacion-guias' not in html:
         errors.append("Falta sección .actualizacion-guias")
     if manifest.get("word_count_refs_en", 0) > 50 and 'referencias' not in html:
         errors.append("Falta sección de referencias en inglés")
@@ -73,8 +73,9 @@ def validate_chapter(cnum: int):
     # Check tables
     expected_tbls = manifest.get("tables", [])
     for t in expected_tbls:
-        tid = f"tabla-{t['id'].replace('.', '-')}"
-        if tid not in html and f"Tabla {t['id']}" not in html:
+        safe_id = re.sub(r"[^A-Za-z0-9]+", "-", str(t["id"]).strip()).strip("-").lower()
+        tid = t.get("html_id") or f"tabla-{safe_id}"
+        if tid not in html and f"Tabla {t['id']}" not in html and f"Table {t['id']}" not in html:
             warnings.append(f"Tabla {t['id']} no detectada en HTML")
 
     # Check leftover placeholders
@@ -145,6 +146,8 @@ def validate_chapter(cnum: int):
 
 def parse_libro_arg(args):
     libro_dir = Path(".")
+    direct_mode = False
+    no_guidelines = False
     rest = []
     i = 0
     while i < len(args):
@@ -154,15 +157,21 @@ def parse_libro_arg(args):
         elif args[i] == "--base-dir" and i + 1 < len(args):
             libro_dir = Path(args[i + 1])
             i += 2
+        elif args[i] == "--directo":
+            direct_mode = True
+            i += 1
+        elif args[i] == "--sin-guias":
+            no_guidelines = True
+            i += 1
         else:
             rest.append(args[i])
             i += 1
-    return libro_dir, rest
+    return libro_dir, direct_mode, no_guidelines, rest
 
 
 def main():
     global CAP_DIR, WORK_DIR
-    libro_dir, rest = parse_libro_arg(sys.argv[1:])
+    libro_dir, direct_mode, no_guidelines, rest = parse_libro_arg(sys.argv[1:])
     CAP_DIR = libro_dir / "salida_html/capitulos"
     WORK_DIR = libro_dir / "work"
     if rest:
@@ -178,7 +187,7 @@ def main():
         nums = sorted(found) if found else list(range(1, 33))
     passed = failed = missing = 0
     for n in nums:
-        r = validate_chapter(n)
+        r = validate_chapter(n, direct_mode=direct_mode, no_guidelines=no_guidelines)
         if r["status"] == "MISSING":
             missing += 1
             print(f"Cap {n:02d}: [FALTA]")

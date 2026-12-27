@@ -28,7 +28,7 @@
     } catch (_) {}
   }
 
-  // ---------- Theme Switcher (8 temas editoriales + selector desplegable) ----------
+  // ---------- Theme Switcher (12 temas editoriales + selector desplegable) ----------
   const bookSlug = (body && body.dataset && body.dataset.bookSlug) ? body.dataset.bookSlug.replace(/[^a-z0-9_-]/gi, "_") : "zipes";
   const defaultCrumb = (body && body.dataset && body.dataset.defaultCrumb) || ("Edición académica · " + (document.querySelectorAll("article.articulo-medico").length || 32) + " capítulos");
   const themes = ["light", "sepia", "ivory", "nyt", "esc", "aha", "hrs", "sage", "contrast", "dark", "nord", "oled"];

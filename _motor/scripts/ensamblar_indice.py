@@ -10,6 +10,7 @@ en un único documento maestro navegable (salida_html/index.html) con:
 
 import json
 import re
+import unicodedata
 from pathlib import Path
 from html import unescape
 
@@ -25,7 +26,6 @@ def strip_tags(s: str) -> str:
 
 
 def norm_search(s: str) -> str:
-    import unicodedata
     return "".join(
         c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn"
     ).lower()
@@ -36,10 +36,8 @@ def extract_article(html_text: str):
     if not m:
         return None
     art = m.group(1)
-    # Fix relative image paths from ../assets/ to assets/
-    art = art.replace('src="../assets/', 'src="assets/')
-    art = art.replace("src='../assets/", "src='assets/")
-    art = art.replace('href="../assets/', 'href="assets/')
+    # Fix relative image paths (../assets/, ./../assets/, /assets/) -> assets/
+    art = re.sub(r'(src|href)=(["\'])(?:\./)?(?:\.\./|/)assets/', r'\1=\2assets/', art, flags=re.I)
     # Rewrite inter-chapter links to internal anchors inside master index.html
     art = re.sub(r'href="cap_(\d+)\.html#([^"]+)"', r'href="#\2"', art)
     art = re.sub(r'href="cap_(\d+)\.html"', lambda mm: f'href="#cap-{int(mm.group(1)):02d}"', art)
@@ -268,8 +266,8 @@ def main():
         art_id = f"cap-{cnum:02d}"
 
         articles_html.append(art)
-        total_figs += len(re.findall(r'<figure\b[^>]*class="fig-medica"', art))
-        total_tbls += len(re.findall(r'<table\b[^>]*class="tabla-medica"', art))
+        total_figs += len(re.findall(r'<figure\b[^>]*class=["\'][^"\']*\bfig-medica\b', art, flags=re.I))
+        total_tbls += len(re.findall(r'<table\b[^>]*class=["\'][^"\']*\btabla-medica\b', art, flags=re.I))
         plain = strip_tags(art)
         total_words += len(plain.split())
 

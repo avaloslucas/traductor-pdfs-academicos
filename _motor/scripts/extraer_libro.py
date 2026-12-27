@@ -754,6 +754,9 @@ def process_chapter(doc: fitz.Document, chap_num: int, title: str, p_start: int,
     work_dir = WORK_ROOT / chap_slug
     img_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
+    # Remove stale PNG crops from prior extractions so orphan files never accumulate
+    for old_png in img_dir.glob("*.png"):
+        old_png.unlink(missing_ok=True)
 
     # Collect TOC headings for this chapter
     toc_titles_norm = {norm_spaces(t).lower() for _, t, _ in toc_tree}

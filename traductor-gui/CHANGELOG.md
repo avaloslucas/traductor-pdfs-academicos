@@ -1,5 +1,15 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.7.1 — 2026-12-26
+- **Corrección de errores y optimización (auditoría QA)**:
+  - Caché del título traducido en `work/titulo_es.json` con clave de título fuente (`src`/`es`), invalidando automáticamente si el usuario edita el título manualmente antes de reanudar.
+  - `dividir_fuente.py` se ejecuta antes de lanzar en paralelo título + guías clínicas (fallo rápido sin esperar llamadas IA).
+  - `validar_html.py` ahora soporta `--directo` y `--sin-guias` (0 falsos errores en modo *Solo HTML* o sin guías) y valida tablas numeradas con guion/inglés (`TABLE 1-1` / `Table`).
+  - `extraer_libro.py` limpia PNGs previos de cada capítulo al re-extraer, evitando acumulación de archivos huérfanos.
+  - `ensamblar_indice.py`: `unicodedata` movido al nivel de módulo, normalización robusta de rutas `./../assets/` y conteo correcto de figuras/tablas con comillas simples o múltiples clases.
+  - `llm.rs`: evita reintentos inútiles ante errores permanentes `auto-denied` de CLIs.
+  - Limpieza de rama redundante en `updater.rs` y comentario obsoleto en `app.js`.
+
 ## v1.7.0 — 2026-12-26
 - **Traducción automática del título del libro al español**:
   - En modo *Traducir*, el título del libro se traduce al español editorial (cacheado en `work/titulo_es.txt`) y se aplica al nombre sugerido del archivo final `.html`, la portada y el índice maestro.

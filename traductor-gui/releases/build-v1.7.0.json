@@ -3,11 +3,11 @@
   "version": "1.7.0",
   "arch": "x86_64",
   "filename": "Traductor_PDF_a_HTML-v1.7.0-x86_64.AppImage",
-  "sha256": "7547c38ba3bacf26ba566af66a2e7abe666e1824375007aff697b7d25be87a8d",
-  "size_bytes": 142305784,
+  "sha256": "c2a97a9e66435f3246bc772a6dc7ac4d12fd022e3b71120dbdc9bb37d80796be",
+  "size_bytes": 142322168,
   "size_mb": 135.7,
-  "built_at_utc": "2026-12-27T00:41:45Z",
-  "git_commit": "0f17a9f",
+  "built_at_utc": "2026-12-27T01:40:36Z",
+  "git_commit": "6356b9e",
   "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11) (built from a source tarball)",
   "embedded_python": "Python 3.12.9, PyMuPDF 2.3, Pillow 13.0.0, numpy 2.5.5"
 }

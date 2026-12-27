@@ -4,28 +4,38 @@ set -euo pipefail
 # Empaquetador autocontenido y versionado de Traductor PDF a HTML (.AppImage x86_64)
 #
 # Uso:
-#   ./traductor-gui/build_appimage.sh                      # Empaqueta la versión actual de Cargo.toml
+#   ./traductor-gui/build_appimage.sh                      # Compila, prueba (--release) y empaqueta la versión de Cargo.toml
 #   ./traductor-gui/build_appimage.sh --bump patch         # Incrementa X.Y.Z -> X.Y.(Z+1), compila y empaqueta
 #   ./traductor-gui/build_appimage.sh --bump minor         # Incrementa X.Y.Z -> X.(Y+1).0, compila y empaqueta
 #   ./traductor-gui/build_appimage.sh --bump major         # Incrementa X.Y.Z -> (X+1).0.0, compila y empaqueta
 #   ./traductor-gui/build_appimage.sh --version 1.2.3      # Fija versión explícita, compila y empaqueta
 #   ./traductor-gui/build_appimage.sh --rebuild            # Fuerza recompilación Rust --release
+#   ./traductor-gui/build_appimage.sh --skip-tests         # Omite cargo test --release
+#   ./traductor-gui/build_appimage.sh --clean-cache        # Limpia la caché externa (~/.cache/traductor-pdf-a-html-build)
+
+export PATH="$HOME/.local/bin:$PATH"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GUI_DIR="$ROOT_DIR/traductor-gui"
 CARGO_TOML="$GUI_DIR/Cargo.toml"
-BUILD_CACHE="$GUI_DIR/build-cache"
 RELEASES_DIR="$GUI_DIR/releases"
-APPDIR="$GUI_DIR/AppDir"
 ARCH="x86_64"
 APP_DISPLAY_NAME="Traductor PDF a HTML"
 APP_SLUG="traductor-pdf-a-html"
 APP_FILE_PREFIX="Traductor_PDF_a_HTML"
 
+# Caché externa fuera del repositorio: mantiene la carpeta del proyecto 100 % limpia
+# mientras reutiliza crates compilados, Python portable y runtime AppImage entre builds.
+EXT_CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/traductor-pdf-a-html-build"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$EXT_CACHE_ROOT/target}"
+BUILD_CACHE="${BUILD_CACHE:-$EXT_CACHE_ROOT/appimage-cache}"
+APPDIR="$EXT_CACHE_ROOT/AppDir"
+
 BUMP_KIND=""
 SET_VERSION=""
 FORCE_REBUILD=0
-KEEP_CACHE=0
+SKIP_TESTS=0
+CLEAN_EXT_CACHE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,12 +53,20 @@ while [[ $# -gt 0 ]]; do
       FORCE_REBUILD=1
       shift
       ;;
+    --skip-tests)
+      SKIP_TESTS=1
+      shift
+      ;;
     --keep-cache)
-      KEEP_CACHE=1
+      # Mantenido por compatibilidad; la caché ahora vive siempre fuera del repo
+      shift
+      ;;
+    --clean-cache)
+      CLEAN_EXT_CACHE=1
       shift
       ;;
     -h|--help)
-      sed -n '4,12p' "$0"
+      sed -n '4,15p' "$0"
       exit 0
       ;;
     *)
@@ -57,6 +75,31 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$CLEAN_EXT_CACHE" -eq 1 ]]; then
+  echo "==> Limpiando caché externa en $EXT_CACHE_ROOT ..."
+  rm -rf "$EXT_CACHE_ROOT"
+fi
+
+# Aceleradores opcionales de compilación (mold/lld + sccache)
+LINKER_LABEL="ld (default)"
+if [[ -z "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}" ]]; then
+  if command -v ld.mold >/dev/null 2>&1 || command -v mold >/dev/null 2>&1; then
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+    LINKER_LABEL="mold"
+  elif command -v ld.lld >/dev/null 2>&1; then
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+    LINKER_LABEL="lld"
+  fi
+fi
+
+CACHE_LABEL="target externo"
+if [[ -z "${RUSTC_WRAPPER:-}" ]] && command -v sccache >/dev/null 2>&1; then
+  if sccache --show-stats >/dev/null 2>&1; then
+    export RUSTC_WRAPPER="$(command -v sccache)"
+    CACHE_LABEL="target externo + sccache"
+  fi
+fi
 
 read_cargo_version() {
   sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"/\1/p' "$CARGO_TOML" | head -n 1
@@ -104,17 +147,49 @@ PY_STANDALONE_URL="https://github.com/astral-sh/python-build-standalone/releases
 PY_TARBALL="$BUILD_CACHE/python-3.12-standalone.tar.gz"
 APPIMAGE_RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
 APPIMAGE_RUNTIME="$BUILD_CACHE/runtime-x86_64"
+PY_ENV_CACHE="$BUILD_CACHE/python-env-cached"
 
-mkdir -p "$BUILD_CACHE" "$RELEASES_DIR"
+mkdir -p "$BUILD_CACHE" "$CARGO_TARGET_DIR" "$RELEASES_DIR"
 
-echo "==> 1/6 Verificando binario Rust release (${APP_DISPLAY_NAME} v${VERSION})..."
-BIN_PATH="$GUI_DIR/target/release/${APP_SLUG}"
+echo "==> 1/6 Compilando y probando Rust release (${APP_DISPLAY_NAME} v${VERSION} | linker: ${LINKER_LABEL} | caché: ${CACHE_LABEL})..."
+BIN_PATH="$CARGO_TARGET_DIR/release/${APP_SLUG}"
+if [[ "$SKIP_TESTS" -eq 0 ]]; then
+  (cd "$GUI_DIR" && cargo test --release --offline)
+fi
 if [[ ! -x "$BIN_PATH" || "$FORCE_REBUILD" -eq 1 ]]; then
-  echo "Compilando binario Rust en modo release..."
+  (cd "$GUI_DIR" && cargo build --release --offline)
+else
+  # Compilación incremental rápida: no-op en ~0.3s si no hubo cambios, recompila en segundos si hubo cambios
   (cd "$GUI_DIR" && cargo build --release --offline)
 fi
 
 echo "==> 2/6 Preparando Python 3.12 portable y runtime AppImage..."
+# Si existe una .AppImage previa en raíz/releases y falta la caché externa, sembrarla 100 % offline
+if [[ ! -x "$PY_ENV_CACHE/bin/python3" || ! -f "$APPIMAGE_RUNTIME" ]]; then
+  PREV_APPIMAGE="$(find "$ROOT_DIR" "$RELEASES_DIR" -maxdepth 1 -type f -name "${APP_FILE_PREFIX}-v*.AppImage" 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$PREV_APPIMAGE" && -x "$PREV_APPIMAGE" ]]; then
+    echo "Sembrando caché offline de Python y runtime desde $(basename "$PREV_APPIMAGE")..."
+    PREV_OFF="$("$PREV_APPIMAGE" --appimage-offset 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$PREV_OFF" =~ ^[0-9]+$ && "$PREV_OFF" -gt 0 ]]; then
+      if [[ ! -f "$APPIMAGE_RUNTIME" ]]; then
+        head -c "$PREV_OFF" "$PREV_APPIMAGE" > "$APPIMAGE_RUNTIME.tmp"
+        chmod +x "$APPIMAGE_RUNTIME.tmp"
+        mv "$APPIMAGE_RUNTIME.tmp" "$APPIMAGE_RUNTIME"
+      fi
+      if [[ ! -x "$PY_ENV_CACHE/bin/python3" ]]; then
+        SEED_TMP="$(mktemp -d)"
+        (cd "$SEED_TMP" && "$PREV_APPIMAGE" --appimage-extract usr/python >/dev/null 2>&1) || true
+        if [[ -x "$SEED_TMP/squashfs-root/usr/python/bin/python3" ]]; then
+          rm -rf "$PY_ENV_CACHE"
+          mv "$SEED_TMP/squashfs-root/usr/python" "$PY_ENV_CACHE"
+          touch "$PY_TARBALL"
+        fi
+        rm -rf "$SEED_TMP"
+      fi
+    fi
+  fi
+fi
+
 if [[ ! -f "$PY_TARBALL" ]]; then
   curl -fsSL -o "$PY_TARBALL.tmp" "$PY_STANDALONE_URL"
   mv "$PY_TARBALL.tmp" "$PY_TARBALL"
@@ -148,7 +223,6 @@ cp "$ROOT_DIR/_motor/scripts/"*.py "$APPDIR/usr/share/${APP_SLUG}/scripts/"
 cp "$ROOT_DIR/_motor/plantilla/academico.css" "$APPDIR/usr/share/${APP_SLUG}/plantilla/"
 cp "$ROOT_DIR/_motor/plantilla/app.js" "$APPDIR/usr/share/${APP_SLUG}/plantilla/"
 
-PY_ENV_CACHE="$BUILD_CACHE/python-env-cached"
 if [[ ! -x "$PY_ENV_CACHE/bin/python3" ]]; then
   echo "==> 4/6 Extrayendo Python portable e instalando PyMuPDF, Pillow y numpy..."
   rm -rf "$PY_ENV_CACHE" "$BUILD_CACHE/python"
@@ -238,14 +312,12 @@ cat > "$OUT_MANIFEST" <<EOF
 }
 EOF
 
-# Regla permanente: limpiar artefactos pesados de compilación dejando solo código + última .AppImage
-if [[ "$KEEP_CACHE" -eq 0 ]]; then
-  echo "==> Limpiando cachés temporales de build (target, build-cache, AppDir, __pycache__)..."
-  rm -rf "$GUI_DIR/target" "$BUILD_CACHE" "$APPDIR" "$ROOT_DIR/_motor/scripts/__pycache__"
-fi
+# Regla permanente: garantizar que la carpeta del proyecto quede sin artefactos temporales
+rm -rf "$GUI_DIR/target" "$GUI_DIR/build-cache" "$GUI_DIR/AppDir" "$ROOT_DIR/_motor/scripts/__pycache__"
 
 echo "✓ Build versionado completado:"
 echo "  - Archivo:     $OUT_RELEASE (${SIZE_MB} MB)"
 echo "  - Acceso raíz: $OUT_ROOT (hard link, 0 bytes extra)"
 echo "  - Checksum:    $OUT_SHA"
 echo "  - Manifiesto:  $OUT_MANIFEST"
+echo "  - Caché fast:  $EXT_CACHE_ROOT (fuera del repositorio)"

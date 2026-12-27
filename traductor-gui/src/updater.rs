@@ -693,13 +693,13 @@ pub async fn check_and_update_from_github(
     installed: Option<InstalledAppInfo>,
     lang: UiLanguage,
 ) -> Result<(ReleaseInfo, String), String> {
-    let baseline = match installed.as_ref().and_then(|i| i.version.as_deref()) {
-        Some(iv) if is_newer_version(running_version, iv) => iv,
-        Some(iv) => iv,
-        None => running_version,
-    };
+    let baseline = installed
+        .as_ref()
+        .and_then(|i| i.version.as_deref())
+        .unwrap_or(running_version);
     let rel = check_github_release(repo, baseline, lang).await?;
-    let need_install = rel.is_newer || installed.is_none() && is_newer_version(&rel.tag, running_version);
+    let need_install = rel.is_newer
+        || (installed.is_none() && is_newer_version(&rel.tag, running_version));
     if need_install {
         let msg = download_and_install_release(&rel, lang).await?;
         Ok((rel, msg))

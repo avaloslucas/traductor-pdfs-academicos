@@ -1,18 +1,19 @@
-# Traductor de PDFs Académicos — Motor HTML y GUI (v1.7.0)
+# Traductor de PDFs Académicos — Motor HTML y GUI (v1.7.1)
 
 Aplicación de escritorio en **Rust (`egui`/`eframe`)** empaquetada como `.AppImage` autocontenida (**Traductor PDF a HTML**) junto con la plantilla de carpeta y el motor Python/HTML/CSS/JS para **organizar, extraer, traducir (o convertir directamente sin IA), validar y empaquetar libros y textos académicos en PDF en un único archivo HTML navegable y 100% offline**.
 
-📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.7.0)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
+📦 **Descargar GUI `.AppImage` para Linux:** [Último Release (v1.7.1)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación GUI (`traductor-gui/`), la estructura de trabajo, la plantilla editorial y los scripts del motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios documentos localmente.
 
-## Novedades de la última versión (v1.7.0)
+## Novedades de la última versión (v1.7.1)
 
-- **Traducción automática del título del libro al español:** en modo *Traducir*, el título se traduce al español editorial (cacheado en `work/titulo_es.txt`) y se aplica al nombre sugerido del `.html`, la portada y el índice maestro.
-- **Gestión inteligente de instalación y actualizaciones en «Acerca de»:** detección automática del estado instalado en el menú y `~/AppImages/`, botón dinámico **Instalar / Desinstalar** y botón **Actualizar** en 1 clic con verificación **SHA-256**, escritura atómica de `.desktop` y limpieza automática de versiones anteriores.
-- **Optimización de velocidad (hasta 3×–6× más rápido en empaquetado):** preparación en paralelo (`tokio::join!`), caché inteligente de extracción PDF al reanudar (`work/.extract_sig.json`), fragmentos ampliados, pooling HTTP/2 (`tcp_nodelay`) y codificación WebP paralela multihilo en `_motor/scripts/empaquetar_unico.py`.
-- **Extracción y recorte universal de figuras (`_motor/scripts/extraer_libro.py`):** soporte ampliado para pies editoriales (`FIGURE 1-1`, `Fig. 1.1`, `Figura 1.1`, `Tabla`, `Cuadro`, `eFig.`, `Fig. S1`), figuras con pie por encima y marcadores automáticos `[[FIGURA: ...]]` para imágenes relevantes sin pie estándar.
-- **Limpieza de código y QA:** eliminado código muerto y ampliada la suite de pruebas unitarias. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Auditoría QA y optimización del pipeline y motor (`_motor/`):**
+  - Caché del título traducido en `work/titulo_es.json` con clave de título fuente (`src`/`es`), invalidando automáticamente si el usuario edita el título antes de reanudar.
+  - `dividir_fuente.py` se ejecuta antes de lanzar en paralelo título + guías clínicas (*fail-fast* sin consumir llamadas IA si falla la fragmentación).
+  - `validar_html.py` incorpora `--directo` y `--sin-guias` (cero falsos errores en modo *Solo HTML* o sin guías) y valida tablas numeradas con guion/inglés (`TABLE 1-1` / `Table`).
+  - `extraer_libro.py` limpia PNGs previos de cada capítulo al re-extraer y `ensamblar_indice.py` normaliza rutas y conteo de figuras/tablas.
+  - `llm.rs` evita reintentos inútiles ante errores permanentes `auto-denied` de CLIs y `scripts/cargo-fast` acelera compilaciones locales con `mold`/`lld` y `sccache`. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## Estructura de la carpeta
 

@@ -401,15 +401,16 @@ impl LlmClient {
                         return Err("CANCELADO".to_string());
                     }
                     last_err = e.clone();
-                    let retryable = e.contains("429")
-                        || e.contains("500")
-                        || e.contains("502")
-                        || e.contains("503")
-                        || e.contains("504")
-                        || e.contains("timed out")
-                        || e.contains("connection")
-                        || e.contains("no output produced")
-                        || e.contains("respuesta vacía");
+                    let retryable = !e.contains("auto-denied")
+                        && (e.contains("429")
+                            || e.contains("500")
+                            || e.contains("502")
+                            || e.contains("503")
+                            || e.contains("504")
+                            || e.contains("timed out")
+                            || e.contains("connection")
+                            || e.contains("no output produced")
+                            || e.contains("respuesta vacía"));
                     if !retryable || attempt == max_attempts {
                         break;
                     }

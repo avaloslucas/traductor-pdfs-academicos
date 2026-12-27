@@ -270,12 +270,18 @@ async fn resolve_spanish_book_title(
     cancel: &CancelSignal,
     tx: &mpsc::UnboundedSender<PipelineEvent>,
 ) -> String {
-    let title_cache = work_dir.join("work/titulo_es.txt");
+    let title_cache = work_dir.join("work/titulo_es.json");
     if resume {
-        if let Ok(cached) = std::fs::read_to_string(&title_cache) {
-            let clean = clean_translated_title(&cached, raw_title);
-            if !clean.is_empty() {
-                return clean;
+        if let Ok(txt) = std::fs::read_to_string(&title_cache) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                if val["src"].as_str() == Some(raw_title) {
+                    if let Some(es) = val["es"].as_str() {
+                        let clean = clean_translated_title(es, raw_title);
+                        if !clean.is_empty() {
+                            return clean;
+                        }
+                    }
+                }
             }
         }
     }
@@ -286,7 +292,11 @@ async fn resolve_spanish_book_title(
     {
         Ok(reply) => {
             let translated = clean_translated_title(&reply, raw_title);
-            let _ = std::fs::write(&title_cache, &translated);
+            let cache_val = serde_json::json!({ "src": raw_title, "es": &translated });
+            let _ = std::fs::write(
+                &title_cache,
+                serde_json::to_string(&cache_val).unwrap_or_default(),
+            );
             if translated != raw_title {
                 let _ = tx.send(PipelineEvent::Log(format!(
                     "{}: {raw_title} -> {translated}",
@@ -548,11 +558,30 @@ async fn run_pipeline_inner(
     } else {
         let llm = llm.expect("LlmClient required for AI modes");
 
-        // Stages 2 & 3 in PARALLEL: chunk long chapters (7500/10500 words) + translate book title + compile guidelines
+        // Stage 2: Fast local chapter chunking (fail fast before any LLM calls)
         let _ = tx.send(PipelineEvent::PhaseUpdate {
             phase: PhaseId::Split,
             status: PhaseStatus::Active,
         });
+        let mut split_args = vec![
+            "--base-dir".to_string(),
+            base_str.clone(),
+            "--target-words".to_string(),
+            "7500".to_string(),
+            "--max-words".to_string(),
+            "10500".to_string(),
+        ];
+        for c in &chapters {
+            split_args.push(c.chapter.to_string());
+        }
+        run_python(&paths, "dividir_fuente.py", &split_args, &cancel, &tx).await?;
+        let _ = tx.send(PipelineEvent::PhaseUpdate {
+            phase: PhaseId::Split,
+            status: PhaseStatus::Done,
+        });
+        check_cancel()?;
+
+        // Stage 3: Translate book title + compile clinical guidelines in PARALLEL
         if req.include_guidelines {
             let _ = tx.send(PipelineEvent::PhaseUpdate {
                 phase: PhaseId::Guidelines,
@@ -567,35 +596,12 @@ async fn run_pipeline_inner(
         let _ = tx.send(PipelineEvent::Stage {
             title: t(
                 lang,
-                "Preparando fragmentos, título y guías en paralelo...",
-                "Preparing chunks, title, and guidelines in parallel...",
+                "Preparando título y guías clínicas...",
+                "Preparing title and clinical guidelines...",
             )
             .to_string(),
             progress: 0.16,
         });
-
-        let mut split_args = vec![
-            "--base-dir".to_string(),
-            base_str.clone(),
-            "--target-words".to_string(),
-            "7500".to_string(),
-            "--max-words".to_string(),
-            "10500".to_string(),
-        ];
-        for c in &chapters {
-            split_args.push(c.chapter.to_string());
-        }
-
-        let split_fut = async {
-            let res = run_python(&paths, "dividir_fuente.py", &split_args, &cancel, &tx).await;
-            if res.is_ok() {
-                let _ = tx.send(PipelineEvent::PhaseUpdate {
-                    phase: PhaseId::Split,
-                    status: PhaseStatus::Done,
-                });
-            }
-            res
-        };
 
         let title_fut = async {
             if mode == ProcessingMode::TranslateEs {
@@ -685,8 +691,7 @@ async fn run_pipeline_inner(
             Ok(loaded)
         };
 
-        let (split_res, resolved_title, guias_res) = tokio::join!(split_fut, title_fut, guias_fut);
-        split_res?;
+        let (resolved_title, guias_res) = tokio::join!(title_fut, guias_fut);
         let guidelines_md = guias_res?;
         effective_book_title = resolved_title;
         let _ = tx.send(PipelineEvent::BookTitleResolved(
@@ -1014,6 +1019,11 @@ async fn run_pipeline_inner(
     run_python(&paths, "envolver_capitulo.py", &wrap_args, &cancel, &tx).await?;
 
     let mut val_args = vec!["--base-dir".to_string(), base_str.clone()];
+    if !mode.uses_ai() {
+        val_args.push("--directo".to_string());
+    } else if !req.include_guidelines {
+        val_args.push("--sin-guias".to_string());
+    }
     val_args.extend(chapter_nums.clone());
     if let Err(e) = run_python(&paths, "validar_html.py", &val_args, &cancel, &tx).await {
         if cancel.is_cancelled() || e == "CANCELADO" {
