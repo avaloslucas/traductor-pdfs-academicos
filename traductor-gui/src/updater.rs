@@ -1,19 +1,28 @@
 use crate::config::UiLanguage;
 use crate::i18n::t;
+use crate::llm::CancelSignal;
 use reqwest::Client;
 use serde_json::Value;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub tag: String,
     pub asset_name: String,
+    pub asset_size: Option<u64>,
     pub download_url: String,
     pub sha256_url: Option<String>,
     pub html_url: String,
     pub is_newer: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateProgress {
+    pub fraction: f32,
+    pub stage: String,
 }
 
 #[derive(Debug, Clone)]
@@ -356,6 +365,7 @@ fn prepare_setup_runner(lang: UiLanguage) -> Result<PathBuf, String> {
 fn clean_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
         .env_remove("APPIMAGE")
         .env_remove("APPDIR")
         .env_remove("ARGV0")
@@ -448,6 +458,7 @@ fn extract_release_info(
         .as_str()
         .unwrap_or("app.AppImage")
         .to_string();
+    let asset_size = app_asset["size"].as_u64().filter(|&s| s > 0);
     let download_url = app_asset["browser_download_url"]
         .as_str()
         .ok_or_else(|| {
@@ -471,6 +482,7 @@ fn extract_release_info(
     Ok(ReleaseInfo {
         tag,
         asset_name,
+        asset_size,
         download_url,
         sha256_url,
         html_url,
@@ -731,16 +743,26 @@ pub async fn install_appimage_file(
         cmd.arg("--move");
     }
 
-    let out = cmd.output().await.map_err(|e| {
-        format!(
-            "{}: {e}",
+    let out = tokio::time::timeout(Duration::from_secs(90), cmd.output())
+        .await
+        .map_err(|_| {
             t(
                 lang,
-                "Error ejecutando appimage-setup",
-                "Failed to execute appimage-setup"
+                "Tiempo de espera agotado ejecutando appimage-setup (90 s).",
+                "Timed out waiting for appimage-setup (90 s).",
             )
-        )
-    })?;
+            .to_string()
+        })?
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                t(
+                    lang,
+                    "Error ejecutando appimage-setup",
+                    "Failed to execute appimage-setup"
+                )
+            )
+        })?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if !out.status.success() {
@@ -897,6 +919,7 @@ async fn check_github_release_web_fallback(
         is_newer: is_newer_version(&tag, baseline_version),
         tag,
         asset_name,
+        asset_size: None,
         download_url: format!("https://github.com{app_rel}"),
         sha256_url,
         html_url: final_url,
@@ -1049,13 +1072,149 @@ fn remove_old_installed_appimage(old_path: &Path, new_path: &Path) {
     }
 }
 
-pub async fn download_and_install_release(
+fn format_download_progress(
+    downloaded: u64,
+    total_bytes: Option<u64>,
+    started: Instant,
+    tag: &str,
+    lang: UiLanguage,
+) -> UpdateProgress {
+    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+    let speed_mb = (downloaded as f64 / (1024.0 * 1024.0)) / elapsed;
+    let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+    let (fraction, stage) = if let Some(tot) = total_bytes.filter(|&n| n > 0) {
+        let ratio = (downloaded as f64 / tot as f64).clamp(0.0, 1.0) as f32;
+        let tot_mb = tot as f64 / (1024.0 * 1024.0);
+        (
+            0.05 + 0.77 * ratio,
+            format!(
+                "{} {} — {:.1} / {:.1} MB ({:.1} MB/s)",
+                t(lang, "Descargando", "Downloading"),
+                tag,
+                dl_mb,
+                tot_mb,
+                speed_mb
+            ),
+        )
+    } else {
+        (
+            0.45,
+            format!(
+                "{} {} — {:.1} MB ({:.1} MB/s)",
+                t(lang, "Descargando", "Downloading"),
+                tag,
+                dl_mb,
+                speed_mb
+            ),
+        )
+    };
+    UpdateProgress { fraction, stage }
+}
+
+async fn download_file_with_curl<F>(
+    curl_bin: &Path,
+    url: &str,
+    dst_file: &Path,
+    total_bytes: Option<u64>,
+    tag: &str,
+    token: Option<&str>,
+    cancel: &CancelSignal,
+    on_progress: &F,
+    lang: UiLanguage,
+) -> Result<u64, String>
+where
+    F: Fn(UpdateProgress) + Send + Sync,
+{
+    let mut cmd = Command::new(curl_bin);
+    cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .arg("-fSL")
+        .arg("--connect-timeout")
+        .arg("20")
+        .arg("--speed-time")
+        .arg("25")
+        .arg("--speed-limit")
+        .arg("10240")
+        .arg("-H")
+        .arg("User-Agent: Traductor-PDF-a-HTML-Updater")
+        .arg("-o")
+        .arg(dst_file);
+    if let Some(tok) = token {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
+    }
+    cmd.arg(url);
+
+    let mut child = cmd.spawn().map_err(|e| format!("curl spawn: {e}"))?;
+    let started = Instant::now();
+    let mut last_bytes = 0u64;
+
+    loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(t(lang, "Actualización cancelada.", "Update cancelled.").to_string());
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("curl wait: {e}"))?
+        {
+            if !status.success() {
+                let mut err_buf = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    use tokio::io::AsyncReadExt;
+                    let _ = se.read_to_string(&mut err_buf).await;
+                }
+                return Err(format!(
+                    "{} ({})",
+                    t(lang, "Descarga fallida con curl", "Download failed with curl"),
+                    err_buf.trim()
+                ));
+            }
+            let final_size = std::fs::metadata(dst_file).map(|m| m.len()).unwrap_or(0);
+            let tot_mb = final_size as f64 / (1024.0 * 1024.0);
+            on_progress(UpdateProgress {
+                fraction: 0.82,
+                stage: format!(
+                    "{} {} — {:.1} MB",
+                    t(lang, "Descargado", "Downloaded"),
+                    tag,
+                    tot_mb
+                ),
+            });
+            return Ok(final_size);
+        }
+
+        let downloaded = std::fs::metadata(dst_file).map(|m| m.len()).unwrap_or(0);
+        if downloaded > last_bytes {
+            last_bytes = downloaded;
+            on_progress(format_download_progress(
+                downloaded,
+                total_bytes,
+                started,
+                tag,
+                lang,
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+pub async fn download_and_install_release<F>(
     info: &ReleaseInfo,
     previous_installed: Option<&InstalledAppInfo>,
+    cancel: &CancelSignal,
+    on_progress: &F,
     lang: UiLanguage,
-) -> Result<(PathBuf, String), String> {
+) -> Result<(PathBuf, String), String>
+where
+    F: Fn(UpdateProgress) + Send + Sync,
+{
     let http = Client::builder()
-        .timeout(Duration::from_secs(600))
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
         .build()
         .map_err(|e| {
             format!(
@@ -1078,34 +1237,145 @@ pub async fn download_and_install_release(
         )
     })?;
 
+    on_progress(UpdateProgress {
+        fraction: 0.04,
+        stage: format!(
+            "{} {}...",
+            t(lang, "Conectando para descargar", "Connecting to download"),
+            info.tag
+        ),
+    });
+
     let dst_file = tmp_dir.join(&info.asset_name);
-    let mut dl_req = http
-        .get(&info.download_url)
-        .header("User-Agent", "Traductor-PDF-a-HTML-Updater");
-    if let Some(tok) = token.as_deref() {
-        dl_req = dl_req.bearer_auth(tok);
-    }
-    let resp = dl_req.send().await.map_err(|e| {
-        format!(
-            "{} {}: {e}",
-            t(lang, "Error descargando", "Error downloading"),
-            info.asset_name
+
+    // Prefer system `curl` (Happy Eyeballs IPv4/IPv6 + HTTP/2 -> 25-75 MB/s on GitHub CDN);
+    // fall back seamlessly to streamed `reqwest` if `curl` is not installed.
+    let downloaded: u64 = if let Some(curl_bin) = crate::detect::find_binary("curl") {
+        let dl_res = download_file_with_curl(
+            &curl_bin,
+            &info.download_url,
+            &dst_file,
+            info.asset_size,
+            &info.tag,
+            token.as_deref(),
+            cancel,
+            on_progress,
+            lang,
         )
-    })?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "{} (HTTP {})",
-            t(lang, "Descarga fallida", "Download failed"),
-            resp.status()
-        ));
-    }
-    let bytes = resp.bytes().await.map_err(|e| {
-        format!(
-            "{}: {e}",
-            t(lang, "Error leyendo descarga", "Error reading download")
-        )
-    })?;
-    if !is_valid_elf_bytes(&bytes) {
+        .await;
+        match dl_res {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(e);
+            }
+        }
+    } else {
+        let mut dl_req = http
+            .get(&info.download_url)
+            .header("User-Agent", "Traductor-PDF-a-HTML-Updater");
+        if let Some(tok) = token.as_deref() {
+            dl_req = dl_req.bearer_auth(tok);
+        }
+        let mut resp = dl_req.send().await.map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            format!(
+                "{} {}: {e}",
+                t(lang, "Error descargando", "Error downloading"),
+                info.asset_name
+            )
+        })?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(format!(
+                "{} (HTTP {st})",
+                t(lang, "Descarga fallida", "Download failed")
+            ));
+        }
+
+        let total_bytes = resp
+            .content_length()
+            .filter(|&n| n > 0)
+            .or(info.asset_size);
+
+        let file = std::fs::File::create(&dst_file).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            format!(
+                "{}: {e}",
+                t(
+                    lang,
+                    "Error creando archivo temporal",
+                    "Error creating temporary file"
+                )
+            )
+        })?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut dl_count: u64 = 0;
+        let started = Instant::now();
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+        loop {
+            if cancel.is_cancelled() {
+                drop(writer);
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(t(lang, "Actualización cancelada.", "Update cancelled.").to_string());
+            }
+            let next_chunk = resp.chunk().await.map_err(|e| {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                format!(
+                    "{}: {e}",
+                    t(lang, "Error leyendo descarga", "Error reading download")
+                )
+            })?;
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            writer.write_all(&chunk).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                format!(
+                    "{}: {e}",
+                    t(
+                        lang,
+                        "Error guardando descarga temporal",
+                        "Error saving temporary download"
+                    )
+                )
+            })?;
+            dl_count = dl_count.saturating_add(chunk.len() as u64);
+
+            if last_emit.elapsed() >= Duration::from_millis(110) {
+                last_emit = Instant::now();
+                on_progress(format_download_progress(
+                    dl_count,
+                    total_bytes,
+                    started,
+                    &info.tag,
+                    lang,
+                ));
+            }
+        }
+
+        writer.flush().map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            format!(
+                "{}: {e}",
+                t(
+                    lang,
+                    "Error finalizando archivo descargado",
+                    "Error finalizing downloaded file"
+                )
+            )
+        })?;
+        drop(writer);
+        dl_count
+    };
+
+    let mut head_bytes = [0u8; 4];
+    let head_ok = std::fs::File::open(&dst_file)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head_bytes))
+        .is_ok();
+    if !head_ok || !is_valid_elf_bytes(&head_bytes) || downloaded == 0 {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(t(
             lang,
@@ -1114,20 +1384,20 @@ pub async fn download_and_install_release(
         )
         .to_string());
     }
-    std::fs::write(&dst_file, &bytes).map_err(|e| {
-        format!(
-            "{}: {e}",
-            t(
-                lang,
-                "Error guardando descarga temporal",
-                "Error saving temporary download"
-            )
-        )
-    })?;
 
     if let Some(sha_url) = &info.sha256_url {
+        on_progress(UpdateProgress {
+            fraction: 0.84,
+            stage: t(
+                lang,
+                "Verificando integridad SHA-256...",
+                "Verifying SHA-256 checksum...",
+            )
+            .to_string(),
+        });
         let mut sha_req = http
             .get(sha_url)
+            .timeout(Duration::from_secs(20))
             .header("User-Agent", "Traductor-PDF-a-HTML-Updater");
         if let Some(tok) = token.as_deref() {
             sha_req = sha_req.bearer_auth(tok);
@@ -1139,6 +1409,7 @@ pub async fn download_and_install_release(
                     let _ = std::fs::write(&sha_path, sha_txt);
                     let chk = Command::new("sha256sum")
                         .kill_on_drop(true)
+                        .stdin(std::process::Stdio::null())
                         .current_dir(&tmp_dir)
                         .arg("-c")
                         .arg(&sha_path)
@@ -1160,6 +1431,24 @@ pub async fn download_and_install_release(
         }
     }
 
+    if cancel.is_cancelled() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(t(lang, "Actualización cancelada.", "Update cancelled.").to_string());
+    }
+
+    on_progress(UpdateProgress {
+        fraction: 0.90,
+        stage: format!(
+            "{} {}...",
+            t(
+                lang,
+                "Instalando, actualizando lanzador GNOME y eliminando versión previa",
+                "Installing, updating GNOME launcher, and removing previous version"
+            ),
+            info.tag
+        ),
+    });
+
     let install_res = install_appimage_file(&dst_file, true, Some(&info.tag), lang).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let (new_appimage, _) = install_res?;
@@ -1171,6 +1460,16 @@ pub async fn download_and_install_release(
     if let Some(running_app) = current_appimage_path() {
         remove_old_installed_appimage(&running_app, &new_appimage);
     }
+
+    on_progress(UpdateProgress {
+        fraction: 1.0,
+        stage: format!(
+            "{} {}. {}",
+            t(lang, "Actualizado a", "Updated to"),
+            info.tag,
+            t(lang, "Reiniciando aplicación...", "Restarting application...")
+        ),
+    });
 
     Ok((
         new_appimage,
@@ -1285,24 +1584,51 @@ pub async fn check_startup_update(
     }
 }
 
-/// One-click update flow: checks GitHub Releases against installed/running version;
-/// if a newer release exists, downloads, verifies SHA-256, installs the new AppImage,
-/// removes any previous installed version cleanly, and returns the path to relaunch.
-pub async fn check_and_update_from_github(
+/// One-click update flow: checks GitHub Releases against installed/running version
+/// (or reuses a release already discovered at startup), streams the download with
+/// live progress, verifies ELF + SHA-256, installs the new AppImage, updates GNOME's
+/// `.desktop` launcher, removes any previous version, and returns the path to relaunch.
+pub async fn check_and_update_from_github<F>(
     repo: &str,
     running_version: &str,
     installed: Option<InstalledAppInfo>,
+    known_release: Option<ReleaseInfo>,
+    cancel: &CancelSignal,
+    on_progress: F,
     lang: UiLanguage,
-) -> Result<UpdateOutcome, String> {
+) -> Result<UpdateOutcome, String>
+where
+    F: Fn(UpdateProgress) + Send + Sync,
+{
     let installed_ver = installed.as_ref().and_then(|i| i.version.as_deref());
     let baseline = installed_ver.unwrap_or(running_version);
-    let rel = check_github_release(repo, baseline, lang).await?;
+    let rel = if let Some(mut pre) = known_release {
+        pre.is_newer = is_newer_version(&pre.tag, baseline);
+        pre
+    } else {
+        on_progress(UpdateProgress {
+            fraction: 0.02,
+            stage: t(
+                lang,
+                "Comprobando GitHub Releases...",
+                "Checking GitHub Releases...",
+            )
+            .to_string(),
+        });
+        check_github_release(repo, baseline, lang).await?
+    };
     let need_install =
         rel.is_newer || (installed.is_none() && is_newer_version(&rel.tag, running_version));
 
     if need_install {
-        let (new_path, message) =
-            download_and_install_release(&rel, installed.as_ref(), lang).await?;
+        let (new_path, message) = download_and_install_release(
+            &rel,
+            installed.as_ref(),
+            cancel,
+            &on_progress,
+            lang,
+        )
+        .await?;
         return Ok(UpdateOutcome {
             release: rel,
             message,

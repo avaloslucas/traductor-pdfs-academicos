@@ -15,17 +15,16 @@
 
 ---
 
-# PDF to HTML Translator — Desktop App & Engine (v1.8.2)
+# PDF to HTML Translator — Desktop App & Engine (v1.8.3)
 
 **Turn long textbooks and PDFs into a single clean `.html` reader with cropped figures, structured tables, instant search, and 12 editorial themes — 100% offline.** Ships as a self-contained Linux `.AppImage` (bilingual **English & Spanish**) with 3 modes: **AI Translate**, **HTML Only (100% No-AI)**, and **AI Layout**.
 
 > **Important note:** This repository contains only the desktop GUI (`traductor-gui/`), editorial templates, and processing engine (`_motor/`). **No copyrighted books or PDFs are included.** Users process their own documents locally.
 
-## ✨ What's New in v1.8.2
+## ✨ What's New in v1.8.3
 
-- **Prominent «About» button in the top bar (`v1.8.2`):** elevated button styling with clear border, bold label, pointer cursor, and accent highlight when open or when an update is available.
-- **Reliable startup update dialog & optional cleanup on uninstall (`v1.8.1`):** fixed Wayland/X11 repaint during startup checks with a clean **Update available** dialog, automatic `releases/latest` fallback when GitHub API returns HTTP 403/429 rate limits, `--check-update` CLI diagnostics, and an uninstall confirmation dialog listing residual config/cache directories with optional purge (`--purge`).
-- **General-purpose editorial focus, «Theme Cover» & 12 refreshed themes (`v1.8.0`):** automatic WCAG ≥ 7:1 editorial palette extraction from the book cover with live 3-swatch preview, opt-in clinical guidelines (off by default for non-medical books across science, engineering, humanities, or literature), and 12 classic book/publication themes (*Classic Book, New York Times, Oxford, The Economist, Nature, Night Reading, OLED Night…*). Full history in [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Ultra-fast update downloads (`curl` + streaming), timeouts & cancellation:** fixed slow buffered downloads by prioritizing `curl` (Happy Eyeballs IPv4/IPv6 + HTTP/2, **~50–70 MB/s**) with chunked streaming fallback (`reqwest` + 64 KB `BufWriter`), stall protection (`--connect-timeout 20 --speed-time 25`), and `90 s` timeout + `stdin=null` in `appimage-setup`.
+- **Live update progress & cleaner modal UI:** real-time progress bar showing percentage, downloaded/total MB, speed (`MB/s`), clear stages (download → SHA-256 → GNOME launcher install → restart), and a **Cancel** button across the startup dialog, «About», and top banner; hides the duplicate top banner while the update modal is open. Full history in [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## What You Get in the Final HTML Reader
 
@@ -38,11 +37,11 @@
 
 ## Quick Start (Linux `.AppImage`)
 
-1. Download `Traductor_PDF_a_HTML-v1.8.2-x86_64.AppImage` from **[Latest Release (v1.8.2)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
+1. Download `Traductor_PDF_a_HTML-v1.8.3-x86_64.AppImage` from **[Latest Release (v1.8.3)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
 2. Make it executable and launch it:
    ```bash
-   chmod +x Traductor_PDF_a_HTML-v1.8.2-x86_64.AppImage
-   ./Traductor_PDF_a_HTML-v1.8.2-x86_64.AppImage
+   chmod +x Traductor_PDF_a_HTML-v1.8.3-x86_64.AppImage
+   ./Traductor_PDF_a_HTML-v1.8.3-x86_64.AppImage
    ```
 3. Drag in your PDF, pick a mode (*HTML Only*, *Translate*, or *AI Layout*) and a reading theme. Open **About** to install it to your desktop menu and check for updates in 1 click.
 

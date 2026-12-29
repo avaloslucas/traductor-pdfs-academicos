@@ -1,5 +1,11 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.8.3 — 2026-12-29
+- **Descarga de actualizaciones ultrarrápida (curl + streaming), progreso en vivo, timeouts y cancelación**:
+  - Resuelto el bloqueo/lentitud extrema en la descarga (`0.4 MB/s` en `reqwest` acumulando 136 MB en RAM sin escribir a disco hasta terminar): ahora descarga prioritariamente con `curl` (Happy Eyeballs IPv4/IPv6 + HTTP/2, **~50–70 MB/s**, actualización completa en ~3–4 s) con fallback en streaming por bloques (`reqwest` + `BufWriter` 64 KB), protección contra cortes (`--connect-timeout 20 --speed-time 25`) y timeout de `90 s` + `stdin=null` en `appimage-setup`.
+  - Nueva barra de progreso en tiempo real con porcentaje, MB descargados/totales, velocidad (`MB/s`), etapas claras (descarga → SHA-256 → instalación/lanzador GNOME → reinicio) y botón **Cancelar** en el cartel inicial, «Acerca de» y la barra superior.
+  - Ocultada la barra superior duplicada mientras el cartel modal «Actualización disponible» está abierto y corregido el glifo `->` en la comparación de versiones.
+
 ## v1.8.2 — 2026-12-29
 - **Botón «Acerca de» con mayor protagonismo visual**:
   - Sustituido el botón fantasma sin borde de la barra superior por un botón elevado con fondo (`BG_SURFACE_ALT`), borde definido (`BORDER_STRONG`), tipografía en negrita, cursor de mano al pasar el ratón y resaltado azul (`ACCENT`) cuando está abierto o hay una actualización pendiente.

@@ -25,7 +25,7 @@ use crate::updater::{
     check_and_update_from_github, check_github_release, check_startup_update,
     current_appimage_path, detect_installed_app, detect_residual_app_data, format_bytes_human,
     install_appimage_file, relaunch_appimage, uninstall_installed_app, InstalledAppInfo,
-    ReleaseInfo, ResidualDataItem, UpdateOutcome,
+    ReleaseInfo, ResidualDataItem, UpdateOutcome, UpdateProgress,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2,
@@ -53,6 +53,7 @@ enum AsyncUiMsg {
     LmStudioModels(Result<Vec<String>, String>),
     AiDetected(DetectionReport),
     StartupUpdateAvailable(Option<ReleaseInfo>),
+    UpdateProgress(UpdateProgress),
     UpdateFinished(Result<UpdateOutcome, String>),
     AppImageActionDone(Result<String, String>),
 }
@@ -125,6 +126,8 @@ struct TraductorApp {
     installed_app: Option<InstalledAppInfo>,
     checking_startup_update: bool,
     updating_app: bool,
+    update_progress: Option<UpdateProgress>,
+    update_cancel: CancelSignal,
     available_update: Option<ReleaseInfo>,
     show_update_dialog: bool,
     update_banner_dismissed: bool,
@@ -215,6 +218,8 @@ impl TraductorApp {
             installed_app: detect_installed_app(),
             checking_startup_update: false,
             updating_app: false,
+            update_progress: None,
+            update_cancel: CancelSignal::new(),
             available_update: None,
             show_update_dialog: false,
             update_banner_dismissed: false,
@@ -538,20 +543,51 @@ impl TraductorApp {
         });
     }
 
-    fn start_auto_update(&mut self) {
+    fn start_auto_update(&mut self, ctx: egui::Context, reuse_known: bool) {
         if self.updating_app || self.running {
             return;
         }
         self.cfg.save();
         self.updating_app = true;
         self.updater_status = None;
+        let lang = self.lang();
+        self.update_progress = Some(UpdateProgress {
+            fraction: 0.02,
+            stage: t(
+                lang,
+                "Iniciando actualización...",
+                "Starting update...",
+            )
+            .to_string(),
+        });
+        let cancel = CancelSignal::new();
+        self.update_cancel = cancel.clone();
         let repo = self.cfg.github_repo.clone();
         let installed = detect_installed_app();
-        let lang = self.lang();
+        let known = if reuse_known {
+            self.available_update.clone()
+        } else {
+            None
+        };
         let tx = self.ui_tx.clone();
+        let progress_tx = self.ui_tx.clone();
+        let progress_ctx = ctx.clone();
         self.rt.spawn(async move {
-            let res = check_and_update_from_github(&repo, APP_VERSION, installed, lang).await;
+            let res = check_and_update_from_github(
+                &repo,
+                APP_VERSION,
+                installed,
+                known,
+                &cancel,
+                move |p| {
+                    let _ = progress_tx.send(AsyncUiMsg::UpdateProgress(p));
+                    progress_ctx.request_repaint();
+                },
+                lang,
+            )
+            .await;
             let _ = tx.send(AsyncUiMsg::UpdateFinished(res));
+            ctx.request_repaint();
         });
     }
 
@@ -664,8 +700,12 @@ impl TraductorApp {
                         self.update_banner_dismissed = false;
                     }
                 }
+                AsyncUiMsg::UpdateProgress(p) => {
+                    self.update_progress = Some(p);
+                }
                 AsyncUiMsg::UpdateFinished(res) => {
                     self.updating_app = false;
+                    self.update_progress = None;
                     self.installed_app = detect_installed_app();
                     match res {
                         Ok(outcome) => {
@@ -1827,18 +1867,56 @@ impl TraductorApp {
 
                         if self.updating_app {
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new(t(
-                                        lang,
-                                        "Procesando con appimage-setup / GitHub...",
-                                        "Processing with appimage-setup / GitHub...",
-                                    ))
-                                    .small()
-                                    .color(ui_kit::TEXT_SECONDARY),
+                            if let Some(up) = &self.update_progress {
+                                let pct = (up.fraction * 100.0).clamp(0.0, 100.0);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{pct:.0}% · {}", up.stage))
+                                                .small()
+                                                .color(ui_kit::ACCENT),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&up.stage);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui_kit::ghost_button(
+                                                ui,
+                                                !self.update_cancel.is_cancelled(),
+                                                t(lang, "Cancelar", "Cancel"),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.update_cancel.cancel();
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(3.0);
+                                ui_kit::slim_progress_bar(
+                                    ui,
+                                    up.fraction,
+                                    ui_kit::ACCENT,
+                                    ui.available_width(),
+                                    6.0,
                                 );
-                            });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(t(
+                                            lang,
+                                            "Procesando con appimage-setup / GitHub...",
+                                            "Processing with appimage-setup / GitHub...",
+                                        ))
+                                        .small()
+                                        .color(ui_kit::TEXT_SECONDARY),
+                                    );
+                                });
+                            }
                         } else if let Some((ok, msg)) = &self.updater_status {
                             ui.add_space(6.0);
                             ui.horizontal_top(|ui| {
@@ -1912,7 +1990,7 @@ impl TraductorApp {
         }
 
         if trigger_update {
-            self.start_auto_update();
+            self.start_auto_update(ctx.clone(), false);
         }
     }
 
@@ -1927,12 +2005,13 @@ impl TraductorApp {
         let lang = self.lang();
         let mut open = self.show_update_dialog;
         let mut trigger_update = false;
+        let mut cancel_update = false;
         let mut later_clicked = false;
 
         let bounds = modal_window_bounds(
             ctx.screen_rect(),
-            Vec2::new(430.0, 210.0),
-            Vec2::new(320.0, 160.0),
+            Vec2::new(450.0, 235.0),
+            Vec2::new(340.0, 175.0),
         );
 
         egui::Window::new(t(
@@ -1940,7 +2019,7 @@ impl TraductorApp {
             "Actualización disponible",
             "Update available",
         ))
-        .id(egui::Id::new("startup_update_modal_v1"))
+        .id(egui::Id::new("startup_update_modal_v2"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -1965,7 +2044,7 @@ impl TraductorApp {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "{}: v{APP_VERSION}  →  {} ({})",
+                    "{}: v{APP_VERSION}  ->  {} ({})",
                     t(lang, "Versión actual", "Current version"),
                     rel.tag,
                     rel.asset_name
@@ -1985,19 +2064,44 @@ impl TraductorApp {
             );
 
             if self.updating_app {
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+                let (frac, stage_txt) = if let Some(up) = &self.update_progress {
+                    (up.fraction, up.stage.clone())
+                } else {
+                    (
+                        0.02,
+                        t(
+                            lang,
+                            "Preparando actualización...",
+                            "Preparing update...",
+                        )
+                        .to_string(),
+                    )
+                };
+                let pct = (frac * 100.0).clamp(0.0, 100.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(
-                        RichText::new(t(
-                            lang,
-                            "Descargando e instalando actualización...",
-                            "Downloading and installing update...",
-                        ))
-                        .small()
-                        .color(ui_kit::ACCENT),
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{pct:.0}%"))
+                                .monospace()
+                                .small()
+                                .strong()
+                                .color(ui_kit::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&stage_txt).small().color(ui_kit::ACCENT),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&stage_txt);
+                        });
+                    });
                 });
+                ui.add_space(4.0);
+                ui_kit::slim_progress_bar(ui, frac, ui_kit::ACCENT, ui.available_width(), 7.0);
             } else if let Some((false, err)) = &self.updater_status {
                 ui.add_space(8.0);
                 ui.horizontal_top(|ui| {
@@ -2012,40 +2116,54 @@ impl TraductorApp {
             ui.separator();
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui_kit::primary_button(
-                    ui,
-                    !self.updating_app && !self.running,
-                    t(lang, "Actualizar ahora", "Update now"),
-                    Vec2::new(132.0, 28.0),
-                )
-                .clicked()
-                {
-                    trigger_update = true;
-                }
-                if !rel.html_url.is_empty()
-                    && ui_kit::ghost_button(
+                if self.updating_app {
+                    if ui_kit::danger_button(
                         ui,
-                        true,
-                        t(lang, "Ver notas", "Release notes"),
+                        !self.update_cancel.is_cancelled(),
+                        t(lang, "Cancelar", "Cancel"),
                     )
                     .clicked()
-                {
-                    let _ = open::that(&rel.html_url);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.updating_app
-                        && ui_kit::ghost_button(ui, true, t(lang, "Más tarde", "Later"))
-                            .clicked()
                     {
-                        later_clicked = true;
+                        cancel_update = true;
                     }
-                });
+                } else {
+                    if ui_kit::primary_button(
+                        ui,
+                        !self.running,
+                        t(lang, "Actualizar ahora", "Update now"),
+                        Vec2::new(132.0, 28.0),
+                    )
+                    .clicked()
+                    {
+                        trigger_update = true;
+                    }
+                    if !rel.html_url.is_empty()
+                        && ui_kit::ghost_button(
+                            ui,
+                            true,
+                            t(lang, "Ver notas", "Release notes"),
+                        )
+                        .clicked()
+                    {
+                        let _ = open::that(&rel.html_url);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui_kit::ghost_button(ui, true, t(lang, "Más tarde", "Later"))
+                            .clicked()
+                        {
+                            later_clicked = true;
+                        }
+                    });
+                }
             });
         });
 
         self.show_update_dialog = open && !later_clicked;
+        if cancel_update {
+            self.update_cancel.cancel();
+        }
         if trigger_update {
-            self.start_auto_update();
+            self.start_auto_update(ctx.clone(), true);
         }
     }
 
@@ -2445,10 +2563,11 @@ impl eframe::App for TraductorApp {
         }
         let lang = self.lang();
 
-        // ================= SILENT STARTUP UPDATE OFFER (ONLY WHEN NEWER) =================
+        // ================= SILENT STARTUP UPDATE OFFER (ONLY WHEN NEWER & MODAL CLOSED) =================
         let mut banner_trigger_update = false;
+        let mut banner_cancel_update = false;
         if let Some(rel) = self.available_update.clone() {
-            if !self.update_banner_dismissed {
+            if !self.update_banner_dismissed && !self.show_update_dialog {
                 egui::TopBottomPanel::top("update_banner")
                     .frame(
                         egui::Frame::NONE
@@ -2460,19 +2579,17 @@ impl eframe::App for TraductorApp {
                         ui.horizontal(|ui| {
                             if self.updating_app {
                                 ui.spinner();
+                                let (frac, stage) = if let Some(up) = &self.update_progress {
+                                    (up.fraction, up.stage.as_str())
+                                } else {
+                                    (0.02, t(lang, "Actualizando...", "Updating..."))
+                                };
+                                ui_kit::slim_progress_bar(ui, frac, ui_kit::ACCENT, 130.0, 6.0);
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{} {}...",
-                                        t(
-                                            lang,
-                                            "Descargando e instalando",
-                                            "Downloading and installing"
-                                        ),
-                                        rel.tag
-                                    ))
-                                    .small()
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                    RichText::new(format!("{:.0}% · {stage}", frac * 100.0))
+                                        .small()
+                                        .strong()
+                                        .color(Color32::WHITE),
                                 );
                             } else {
                                 ui_kit::status_dot(ui, ui_kit::ACCENT, true);
@@ -2507,30 +2624,41 @@ impl eframe::App for TraductorApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if !self.updating_app
-                                        && ui_kit::ghost_button(
+                                    if self.updating_app {
+                                        if ui_kit::ghost_button(
+                                            ui,
+                                            !self.update_cancel.is_cancelled(),
+                                            t(lang, "Cancelar", "Cancel"),
+                                        )
+                                        .clicked()
+                                        {
+                                            banner_cancel_update = true;
+                                        }
+                                    } else {
+                                        if ui_kit::ghost_button(
                                             ui,
                                             true,
                                             t(lang, "Más tarde", "Later"),
                                         )
                                         .clicked()
-                                    {
-                                        self.update_banner_dismissed = true;
-                                    }
-                                    if ui_kit::primary_button(
-                                        ui,
-                                        !self.updating_app && !self.running,
-                                        t(lang, "Actualizar ahora", "Update now"),
-                                        Vec2::new(118.0, 24.0),
-                                    )
-                                    .on_hover_text(t(
-                                        lang,
-                                        "Descarga la nueva versión, actualiza el lanzador de GNOME, borra la previa y reinicia automáticamente",
-                                        "Downloads the new version, updates the GNOME launcher, removes the previous version, and restarts automatically",
-                                    ))
-                                    .clicked()
-                                    {
-                                        banner_trigger_update = true;
+                                        {
+                                            self.update_banner_dismissed = true;
+                                        }
+                                        if ui_kit::primary_button(
+                                            ui,
+                                            !self.running,
+                                            t(lang, "Actualizar ahora", "Update now"),
+                                            Vec2::new(118.0, 24.0),
+                                        )
+                                        .on_hover_text(t(
+                                            lang,
+                                            "Descarga la nueva versión, actualiza el lanzador de GNOME, borra la previa y reinicia automáticamente",
+                                            "Downloads the new version, updates the GNOME launcher, removes the previous version, and restarts automatically",
+                                        ))
+                                        .clicked()
+                                        {
+                                            banner_trigger_update = true;
+                                        }
                                     }
                                 },
                             );
@@ -2538,8 +2666,11 @@ impl eframe::App for TraductorApp {
                     });
             }
         }
+        if banner_cancel_update {
+            self.update_cancel.cancel();
+        }
         if banner_trigger_update {
-            self.start_auto_update();
+            self.start_auto_update(ctx.clone(), true);
         }
 
         // ================= BOTTOM ACTION BAR =================
