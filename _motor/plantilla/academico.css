@@ -449,7 +449,11 @@
   --brand-mark-bg: linear-gradient(135deg, #990b1a, #c10e21);
 }
 
-/* Tema HRS — Heart Rhythm Society */
+[data-theme="aha"] .articulo-medico {
+  border-top: 3px solid #c10e21;
+}
+
+/* Tema Nature / Ciencia — Monografías y revistas científicas */
 [data-theme="hrs"] {
   --bg-page: #edf4f6;
   --bg-surface: #ffffff;
@@ -1233,7 +1237,7 @@ mark.indispensable {
 }
 
 .perla-clinica::before {
-  content: "PUNTO INDISPENSABLE · ";
+  content: "PUNTO CLAVE · ";
   font-family: var(--font-sans);
   font-size: 0.69rem;
   font-weight: 800;
@@ -1564,14 +1568,23 @@ mark.indispensable {
   opacity: 0.52;
 }
 
+.portada-rule {
+  width: 72px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--portada-accent, #f6d365);
+  margin: 18px 0 20px;
+  opacity: 0.85;
+}
+
 .portada-kicker {
   display: inline-block;
   text-transform: uppercase;
   letter-spacing: 0.14em;
   font-size: 0.68rem;
-  color: #a8d8f8;
-  background: rgba(255, 255, 255, 0.09);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--portada-kicker, #a8d8f8);
+  background: rgba(255, 255, 255, 0.10);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 999px;
   padding: 4px 12px;
   font-weight: 700;
@@ -1589,7 +1602,7 @@ mark.indispensable {
 .portada-sub {
   margin: 0;
   font-size: 0.96rem;
-  color: #cfe1f0;
+  color: var(--portada-sub, #cfe1f0);
   line-height: 1.5;
 }
 
@@ -1611,7 +1624,7 @@ mark.indispensable {
 .stat-card strong {
   display: block;
   font-size: 1.38rem;
-  color: #f6d365;
+  color: var(--portada-accent, #f6d365);
   font-variant-numeric: tabular-nums;
   line-height: 1.2;
 }

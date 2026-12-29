@@ -15,20 +15,21 @@
 
 ---
 
-# Traductor PDF a HTML — Motor y App de Escritorio (v1.7.5)
+# Traductor PDF a HTML — Motor y App de Escritorio (v1.8.2)
 
-**Convertí y traducí libros o PDFs largos en un único archivo `.html` cómodo de leer, con figuras recortadas, tablas, buscador instantáneo y 12 temas visuales — 100 % offline.** Incluye aplicación gráfica autocontenida para Linux (`.AppImage`) en **Español e Inglés** y 3 modos de uso: **Traducir con IA**, **Solo HTML (100 % sin IA)** y **Maquetar con IA**.
+**Convertí y traducí libros o PDFs largos en un único archivo `.html` cómodo de leer, con figuras recortadas, tablas, buscador instantáneo y 12 temas editoriales — 100 % offline.** Incluye aplicación gráfica autocontenida para Linux (`.AppImage`) en **Español e Inglés** y 3 modos de uso: **Traducir con IA**, **Solo HTML (100 % sin IA)** y **Maquetar con IA**.
 
 > **Nota importante:** Este repositorio contiene únicamente la aplicación (`traductor-gui/`), la plantilla editorial y el motor (`_motor/`). **No incluye libros ni PDFs protegidos por derechos de autor.** Cada usuario procesa sus propios archivos localmente.
 
-## ✨ Novedades de la última versión (v1.7.5)
+## ✨ Novedades de la última versión (v1.8.2)
 
-- **Comprobación silenciosa de actualizaciones al iniciar:** consulta GitHub Releases en segundo plano (`check_startup_update`) sin mostrar nada si ya estás al día o sin conexión; si hay nueva versión, muestra una barra discreta ofreciendo **Actualizar ahora** (con descarga, verificación SHA-256, limpieza y reinicio automático) o **Más tarde**.
-- **Sincronización garantizada del lanzador `.desktop` de GNOME al actualizar (`sync_desktop_launcher`):** verifica y reescribe atómicamente `~/.local/share/applications/appimage-setup-traductor-pdf-a-html.desktop`, elimina duplicados obsoletos y refresca la base de escritorio e íconos de GNOME. Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
+- **Botón «Acerca de» con mayor protagonismo visual (`v1.8.2`):** botón elevado con fondo, borde definido, tipografía en negrita, cursor de mano y resaltado azul cuando está abierto o hay una actualización pendiente.
+- **Actualizador inicial fiable + borrado de datos residuales al desinstalar (`v1.8.1`):** refresco corregido en Wayland/X11 con cartel emergente **«Actualización disponible»**, fallback automático vía `releases/latest` ante *rate limit* HTTP 403/429 de GitHub API, diagnóstico `--check-update` y diálogo de confirmación al desinstalar para purgar opcionalmente configuración/caché (`--purge`).
+- **Enfoque editorial general, «Tematizar portada» y 12 temas renovados (`v1.8.0`):** extracción automática de paleta accesible (WCAG ≥ 7:1) desde la portada del libro con vista previa en vivo, guías clínicas vigentes opcionales (desactivadas por defecto para evitar falsos positivos en libros de ciencia, ingeniería, derecho o literatura) y 12 nuevos temas clásicos (*Libro Clásico, New York Times, Oxford, The Economist, Nature, Lectura Nocturna, Noche OLED…*). Ver historial completo en [traductor-gui/CHANGELOG.md](traductor-gui/CHANGELOG.md).
 
 ## ¿Qué ofrece el HTML final que genera?
 
-- **Un único archivo `.html` 100 % offline:** incluye portada, índice navegable por capítulos, buscador rápido, figuras optimizadas (WebP) y 12 temas de lectura (*Claro clínico, NYT, ESC, AHA, HRS, Oscuro guardia, Noche OLED…*).
+- **Un único archivo `.html` 100 % offline:** incluye portada (con tematización automática opcional), índice navegable por capítulos, buscador rápido, figuras optimizadas (WebP) y 12 temas editoriales (*Libro Clásico, Edición Bolsillo, New York Times, Oxford, The Economist, Nature, Lectura Nocturna, Noche OLED…*).
 - **3 modos a elección:**
   1. **Traducir (IA):** traducción fiel al español editorial + traducción automática del título + tablas, figuras y guías clínicas.
   2. **Solo HTML (sin IA):** conversión instantánea y 100 % offline en el idioma original, sin API keys ni cuota.
@@ -37,11 +38,11 @@
 
 ## Cómo usarlo en 3 pasos (App Linux `.AppImage`)
 
-1. Descargá `Traductor_PDF_a_HTML-v1.7.5-x86_64.AppImage` desde **[Último Release (v1.7.5)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
+1. Descargá `Traductor_PDF_a_HTML-v1.8.2-x86_64.AppImage` desde **[Último Release (v1.8.2)](https://github.com/avaloslucas/traductor-pdfs-academicos/releases/latest)**.
 2. Dale permiso de ejecución y abrila:
    ```bash
-   chmod +x Traductor_PDF_a_HTML-v1.7.5-x86_64.AppImage
-   ./Traductor_PDF_a_HTML-v1.7.5-x86_64.AppImage
+   chmod +x Traductor_PDF_a_HTML-v1.8.2-x86_64.AppImage
+   ./Traductor_PDF_a_HTML-v1.8.2-x86_64.AppImage
    ```
 3. Arrastrá tu PDF, elegí el modo (*Solo HTML*, *Traducir* o *Maquetar IA*) y el tema de lectura. Desde **Acerca de** podés integrarla al menú y mantenerla actualizada en 1 clic.
 

@@ -35,20 +35,20 @@
 
   // ---------- Theme Switcher (12 temas editoriales + selector desplegable) ----------
   const bookSlug = (body && body.dataset && body.dataset.bookSlug) ? body.dataset.bookSlug.replace(/[^a-z0-9_-]/gi, "_") : "zipes";
-  const defaultCrumb = (body && body.dataset && body.dataset.defaultCrumb) || ("Edición académica · " + (document.querySelectorAll("article.articulo-medico").length || 32) + " capítulos");
+  const defaultCrumb = (body && body.dataset && body.dataset.defaultCrumb) || ("Edición HTML · " + (document.querySelectorAll("article.articulo-medico").length || 1) + " capítulos");
   const themes = ["light", "sepia", "ivory", "nyt", "esc", "aha", "hrs", "sage", "contrast", "dark", "nord", "oled"];
   const themeLabels = {
-    light: "Claro",
-    sepia: "Sepia",
-    ivory: "Marfil",
+    light: "Clásico",
+    sepia: "Bolsillo",
+    ivory: "Literaria",
     nyt: "NYT",
-    esc: "ESC",
-    aha: "AHA",
-    hrs: "HRS",
-    sage: "Quirófano",
-    contrast: "Contraste",
-    dark: "Oscuro",
-    nord: "Nord",
+    esc: "Oxford",
+    aha: "Economist",
+    hrs: "Nature",
+    sage: "Biblioteca",
+    contrast: "Tinta AAA",
+    dark: "Nocturna",
+    nord: "Nórdico",
     oled: "OLED",
   };
   const defaultTheme = (body && body.dataset && body.dataset.defaultTheme && themes.includes(body.dataset.defaultTheme))
@@ -726,7 +726,7 @@
     if (!searchResults) return;
     const q = (query || "").trim();
     if (q.length < 2 && activeSearchType === "ALL") {
-      searchResults.innerHTML = '<div class="search-empty">Escribe al menos 2 caracteres para buscar, o selecciona un filtro rápido (<strong>Guías</strong>, <strong>Indispensable</strong>, <strong>Figura</strong>, <strong>Sección</strong>).</div>';
+      searchResults.innerHTML = '<div class="search-empty">Escribe al menos 2 caracteres para buscar, o selecciona un filtro rápido.</div>';
       return;
     }
     const tokens = q ? norm(q).split(/\s+/).filter(Boolean) : [];
@@ -746,7 +746,7 @@
       }
     }
     if (hits.length === 0) {
-      searchResults.innerHTML = '<div class="search-empty">Sin resultados' + (q ? ' para «' + escapeHtml(q) + '»' : '') + '. Prueba con otra palabra o sigla clínica (ej. FA, TV, SND, WPW, IKr, Clase I).</div>';
+      searchResults.innerHTML = '<div class="search-empty">Sin resultados' + (q ? ' para «' + escapeHtml(q) + '»' : '') + '. Prueba con otra palabra o término del libro.</div>';
       return;
     }
     const html = hits.map((h) => {
@@ -1547,10 +1547,12 @@
     AEF: ["Fístula atrioesofágica", "Atrioesophageal fistula"],
   };
 
+  const medicalGlossaryEnabled =
+    (body && body.dataset && body.dataset.medicalGlossary === "1") || bookSlug === "zipes";
   const tt = document.createElement("div");
   tt.className = "abbr-tooltip";
   tt.id = "abbr-tooltip";
-  body.appendChild(tt);
+  if (medicalGlossaryEnabled) body.appendChild(tt);
 
   let ttTimer = null;
   let lastWord = "";
@@ -1587,38 +1589,40 @@
     lastWord = "";
   }
 
-  document.addEventListener("pointermove", (e) => {
-    if (e.pointerType === "touch") return;
-    if (e.target.closest("#hl-toolbar, .modal-overlay, .lightbox-overlay, .topbar, .sidebar")) {
-      hideTooltip();
-      return;
-    }
-    clearTimeout(ttTimer);
-    ttTimer = setTimeout(() => {
-      const w = wordAtPoint(e.clientX, e.clientY);
-      if (!w) { hideTooltip(); return; }
-      const entry = Object.prototype.hasOwnProperty.call(GLOSARIO_ABREV, w) ? GLOSARIO_ABREV[w] : null;
-      if (!entry) { hideTooltip(); return; }
-      if (w !== lastWord) {
-        lastWord = w;
-        tt.innerHTML =
-          '<div class="abbr-tt-head">' + escapeHtml(w) + '</div>' +
-          '<div class="abbr-tt-row"><span class="abbr-tt-lang">ES</span>' + escapeHtml(entry[0]) + '</div>' +
-          '<div class="abbr-tt-row"><span class="abbr-tt-lang en">EN</span>' + escapeHtml(entry[1]) + '</div>';
+  if (medicalGlossaryEnabled) {
+    document.addEventListener("pointermove", (e) => {
+      if (e.pointerType === "touch") return;
+      if (e.target.closest("#hl-toolbar, .modal-overlay, .lightbox-overlay, .topbar, .sidebar")) {
+        hideTooltip();
+        return;
       }
-      tt.classList.add("open");
-      const tw = tt.offsetWidth || 260;
-      const th = tt.offsetHeight || 72;
-      let left = e.clientX + 14;
-      let top = e.clientY + 18;
-      if (left + tw > window.innerWidth - 10) left = e.clientX - tw - 12;
-      if (top + th > window.innerHeight - 10) top = e.clientY - th - 12;
-      tt.style.left = Math.max(8, left) + "px";
-      tt.style.top = Math.max(60, top) + "px";
-    }, 90);
-  }, { passive: true });
+      clearTimeout(ttTimer);
+      ttTimer = setTimeout(() => {
+        const w = wordAtPoint(e.clientX, e.clientY);
+        if (!w) { hideTooltip(); return; }
+        const entry = Object.prototype.hasOwnProperty.call(GLOSARIO_ABREV, w) ? GLOSARIO_ABREV[w] : null;
+        if (!entry) { hideTooltip(); return; }
+        if (w !== lastWord) {
+          lastWord = w;
+          tt.innerHTML =
+            '<div class="abbr-tt-head">' + escapeHtml(w) + '</div>' +
+            '<div class="abbr-tt-row"><span class="abbr-tt-lang">ES</span>' + escapeHtml(entry[0]) + '</div>' +
+            '<div class="abbr-tt-row"><span class="abbr-tt-lang en">EN</span>' + escapeHtml(entry[1]) + '</div>';
+        }
+        tt.classList.add("open");
+        const tw = tt.offsetWidth || 260;
+        const th = tt.offsetHeight || 72;
+        let left = e.clientX + 14;
+        let top = e.clientY + 18;
+        if (left + tw > window.innerWidth - 10) left = e.clientX - tw - 12;
+        if (top + th > window.innerHeight - 10) top = e.clientY - th - 12;
+        tt.style.left = Math.max(8, left) + "px";
+        tt.style.top = Math.max(60, top) + "px";
+      }, 90);
+    }, { passive: true });
 
-  window.addEventListener("scroll", hideTooltip, { passive: true });
+    window.addEventListener("scroll", hideTooltip, { passive: true });
+  }
 
   // ---------- Keyboard Shortcuts ----------
   document.addEventListener("keydown", (e) => {

@@ -1,5 +1,28 @@
 # Historial de versiones — Traductor PDF a HTML
 
+## v1.8.2 — 2026-12-29
+- **Botón «Acerca de» con mayor protagonismo visual**:
+  - Sustituido el botón fantasma sin borde de la barra superior por un botón elevado con fondo (`BG_SURFACE_ALT`), borde definido (`BORDER_STRONG`), tipografía en negrita, cursor de mano al pasar el ratón y resaltado azul (`ACCENT`) cuando está abierto o hay una actualización pendiente.
+
+## v1.8.1 — 2026-12-29
+- **Comprobación de actualizaciones fiable al iniciar y cartel emergente**:
+  - Corregido el refresco en Wayland/X11 durante la consulta inicial (`checking_startup_update` integrado en el bucle de repintado) para que el aviso nunca quede retenido hasta mover el ratón.
+  - Si hay una versión nueva en GitHub Releases, se muestra un **cartel emergente («Actualización disponible»)** con versión actual → nueva, botones **Actualizar ahora** y **Más tarde**; si no hay actualizaciones (o sin conexión), no muestra nada.
+  - Fallback automático sin límite de peticiones vía `github.com/<repo>/releases/latest` cuando `api.github.com` devuelve HTTP 403/429 (*rate limit*), mensaje explícito en «Acerca de» comparando versión local vs GitHub, y nuevo diagnóstico CLI `--check-update`.
+- **Confirmación de borrado de datos residuales al desinstalar**:
+  - Al pulsar **Desinstalar**, se abre un diálogo de confirmación listando los directorios residuales detectados y su tamaño (`~/.config/traductorpdfahtml`, `~/.cache/traductorpdfahtml`, temporales) con opción para eliminarlos o conservarlos.
+  - Evita recrear `config.json` al cerrar la app tras purgar los datos residuales (`skip_save_on_exit`) y añade `--purge` / pregunta interactiva en `appimage-setup --uninstall`.
+
+## v1.8.0 — 2026-12-29
+- **Enfoque editorial general y «Tematizar portada»**:
+  - Reemplazada la opción **«Trazado ECG»** por **«Tematizar portada»** (`--tematizar-portada`): extrae automáticamente una paleta editorial accesible (contraste WCAG ≥ 7:1) a partir de la imagen de portada del libro para el fondo degradado, el filete editorial y los acentos de estadísticas, con vista previa en vivo de 3 muestras de color en la GUI.
+  - Reemplazado el icono de pulso ECG de la barra superior del HTML por un icono universal de libro abierto y neutralizados textos del lector HTML (*«Buscar en el libro...»*, *«Tablas»*, *«PUNTO CLAVE»*).
+  - Prompts de IA generalizados para cualquier disciplina (ciencia, ingeniería, humanidades, literatura, derecho o medicina) y eliminada la nota artificial *«sin bloque externo de guías clínicas»* cuando no se incluyen guías.
+- **Guías clínicas vigentes activables / desactivables**:
+  - Opción **«Guías clínicas vigentes (medicina)»** desactivada por defecto para uso general y activable en 1 clic: al activarla busca siempre las últimas guías publicadas (expiración de caché tras 24 h para evitar guías desactualizadas) y habilita el filtro *Guías* y el glosario de siglas médicas (`data-medical-glossary="1"`), evitando falsos positivos en libros de otras materias (ej. `AI`, `CS`, `HR`).
+- **Catálogo renovado de 12 temas de publicaciones y libros clásicos**:
+  - *Libro Clásico*, *Edición Bolsillo*, *Revista Literaria*, *New York Times*, *Oxford / Académico*, *The Economist*, *Nature / Ciencia*, *Biblioteca Verde*, *Tinta Negra (AAA)*, *Lectura Nocturna*, *Nórdico / Pizarra* y *Noche OLED* (100 % compatibles con preferencias guardadas).
+
 ## v1.7.5 — 2026-12-27
 - **Comprobación silenciosa de actualizaciones al iniciar**:
   - Al abrir la app, consulta en segundo plano GitHub Releases (`check_startup_update`). Si no hay nueva versión (o sin conexión), no muestra absolutamente nada.

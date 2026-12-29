@@ -41,7 +41,7 @@ pub struct JobRequest {
     pub cover_mode: CoverMode,
     pub cover_page: u32,
     pub custom_cover_path: Option<PathBuf>,
-    pub show_ecg_line: bool,
+    pub theme_cover_from_image: bool,
     pub default_theme: String,
     pub include_guidelines: bool,
     pub custom_guidelines_path: Option<PathBuf>,
@@ -626,10 +626,22 @@ async fn run_pipeline_inner(
             if !req.include_guidelines {
                 return Ok::<Option<String>, String>(None);
             }
+            // Reuse cached guidelines only within a recent 24h resume session so
+            // future runs always look up the latest clinical guidelines.
             let cached_guias = if req.resume_existing && guidelines_file.exists() {
-                std::fs::read_to_string(&guidelines_file)
+                let is_fresh = std::fs::metadata(&guidelines_file)
+                    .and_then(|m| m.modified())
                     .ok()
-                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|age| age.as_secs() < 86_400)
+                    .unwrap_or(false);
+                if is_fresh {
+                    std::fs::read_to_string(&guidelines_file)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -968,7 +980,8 @@ async fn run_pipeline_inner(
         "titulo_archivo": effective_book_title,
         "subtitulo": req.book_subtitle,
         "kicker": req.book_kicker,
-        "mostrar_ecg": req.show_ecg_line,
+        "tematizar_portada": req.theme_cover_from_image,
+        "glosario_medico": req.include_guidelines && mode.uses_ai(),
         "tema_defecto": req.default_theme,
         "modo_portada": req.cover_mode.as_cli_arg(),
     });
@@ -1059,10 +1072,13 @@ async fn run_pipeline_inner(
         "--modo-portada".to_string(),
         req.cover_mode.as_cli_arg().to_string(),
     ];
-    if req.show_ecg_line {
-        idx_args.push("--ecg".to_string());
+    if req.theme_cover_from_image {
+        idx_args.push("--tematizar-portada".to_string());
     } else {
-        idx_args.push("--sin-ecg".to_string());
+        idx_args.push("--sin-tematizar-portada".to_string());
+    }
+    if req.include_guidelines && mode.uses_ai() {
+        idx_args.push("--glosario-medico".to_string());
     }
     idx_args.push("--capitulos".to_string());
     idx_args.extend(chapter_nums);

@@ -38,7 +38,9 @@ Opciones:
   --install-github <user/repo>  Descarga el último release .AppImage desde GitHub e instala.
   --update <user/repo>          Comprueba/descarga el último release desde GitHub y actualiza
                                 reemplazando versiones .AppImage anteriores de la app.
-  --uninstall [objetivo]        Elimina la entrada del menú, icono y .AppImage instalada.
+  --uninstall [objetivo] [--purge]
+                                Elimina la entrada del menú, icono y .AppImage instalada
+                                (con --purge o confirmación interactiva borra datos residuales).
   --list, -l                    Lista los AppImages instalados por appimage-setup.
   --help, -h                    Muestra esta ayuda.
 
@@ -423,8 +425,44 @@ list_installed() {
   fi
 }
 
+clean_residual_data() {
+  local slug="$1" force_purge="${2:-0}"
+  [[ "$slug" == "traductor-pdf-a-html" ]] || return 0
+  local xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+  local xdg_cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+  local -a residual=()
+  local cand
+  for cand in \
+    "$xdg_cfg/traductorpdfahtml" \
+    "$xdg_cache/traductorpdfahtml" \
+    "$XDG_DATA_HOME_DIR/traductorpdfahtml" \
+    "/tmp/traductor-pdf-a-html-update" \
+    "/tmp/traductor-pdf-a-html-setup-runner"; do
+    [[ -e "$cand" ]] && residual+=("$cand")
+  done
+  (( ${#residual[@]} > 0 )) || return 0
+
+  local do_remove="$force_purge"
+  if [[ "$do_remove" -eq 0 && -t 0 ]]; then
+    echo "Se encontraron datos residuales de la aplicación:"
+    printf '  - %s\n' "${residual[@]}"
+    local ans=""
+    read -r -p "¿Eliminar también configuración, caché y temporales? [s/N]: " ans || true
+    case "${ans,,}" in
+      s|si|sí|y|yes) do_remove=1 ;;
+    esac
+  fi
+
+  if [[ "$do_remove" -eq 1 ]]; then
+    for cand in "${residual[@]}"; do
+      rm -rf "$cand"
+      info "Datos residuales eliminados: $cand"
+    done
+  fi
+}
+
 uninstall_app() {
-  local target="${1:-}"
+  local target="${1:-}" force_purge="${2:-0}"
   [[ -n "$target" ]] || die "Indica el nombre de la aplicación a desinstalar (usa --list para verlas)."
   local slug desktop_file app_path icon_path removed=0
   slug="$(slugify "$target")"
@@ -461,12 +499,14 @@ uninstall_app() {
     die "No se encontró la entrada instalada: $desktop_file"
   fi
   refresh_desktop_caches
+  clean_residual_data "$slug" "$force_purge"
   info "Desinstalada: $target"
 }
 
 MODE=""
 TARGET=""
 DO_MOVE=0
+DO_PURGE=0
 FORCED_NAME=""
 
 while [[ $# -gt 0 ]]; do
@@ -477,6 +517,8 @@ while [[ $# -gt 0 ]]; do
       MODE="github"; TARGET="${2:-}"; shift 2 ;;
     --uninstall)
       MODE="uninstall"; TARGET="${2:-}"; shift 2 ;;
+    --purge)
+      DO_PURGE=1; shift ;;
     --list|-l)
       MODE="list"; shift ;;
     --move|-m)
@@ -493,7 +535,7 @@ done
 case "$MODE" in
   install)   install_appimage "$TARGET" "$DO_MOVE" "$FORCED_NAME" ;;
   github)    install_from_github "$TARGET" "$FORCED_NAME" ;;
-  uninstall) uninstall_app "$TARGET" ;;
+  uninstall) uninstall_app "$TARGET" "$DO_PURGE" ;;
   list)      list_installed ;;
   *)         usage; exit 1 ;;
 esac

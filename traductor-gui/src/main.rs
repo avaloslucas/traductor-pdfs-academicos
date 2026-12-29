@@ -22,9 +22,10 @@ use crate::pipeline::{
 };
 use crate::runtime::RuntimePaths;
 use crate::updater::{
-    check_and_update_from_github, check_startup_update, current_appimage_path,
-    detect_installed_app, install_appimage_file, relaunch_appimage, uninstall_installed_app,
-    InstalledAppInfo, ReleaseInfo, UpdateOutcome,
+    check_and_update_from_github, check_github_release, check_startup_update,
+    current_appimage_path, detect_installed_app, detect_residual_app_data, format_bytes_human,
+    install_appimage_file, relaunch_appimage, uninstall_installed_app, InstalledAppInfo,
+    ReleaseInfo, ResidualDataItem, UpdateOutcome,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2,
@@ -80,6 +81,7 @@ struct TraductorApp {
     cover_error: Option<String>,
     cover_texture: Option<TextureHandle>,
     cover_texture_source: Option<PathBuf>,
+    cover_palette_preview: Option<[Color32; 3]>,
 
     // Guidelines & advanced
     custom_guidelines_path: Option<PathBuf>,
@@ -121,11 +123,17 @@ struct TraductorApp {
     // About & AppImage updater
     show_about_window: bool,
     installed_app: Option<InstalledAppInfo>,
+    checking_startup_update: bool,
     updating_app: bool,
     available_update: Option<ReleaseInfo>,
+    show_update_dialog: bool,
     update_banner_dismissed: bool,
     latest_release: Option<ReleaseInfo>,
     updater_status: Option<(bool, String)>,
+    show_uninstall_dialog: bool,
+    uninstall_remove_residual: bool,
+    residual_data_items: Vec<ResidualDataItem>,
+    skip_save_on_exit: bool,
     pending_exit_at: Option<Instant>,
 }
 
@@ -171,6 +179,7 @@ impl TraductorApp {
             cover_error: None,
             cover_texture: None,
             cover_texture_source: None,
+            cover_palette_preview: None,
             custom_guidelines_path: None,
             chapter_range_expr: String::new(),
             show_api_key: false,
@@ -204,11 +213,17 @@ impl TraductorApp {
             save_feedback: None,
             show_about_window: false,
             installed_app: detect_installed_app(),
+            checking_startup_update: false,
             updating_app: false,
             available_update: None,
+            show_update_dialog: false,
             update_banner_dismissed: false,
             latest_release: None,
             updater_status: None,
+            show_uninstall_dialog: false,
+            uninstall_remove_residual: true,
+            residual_data_items: Vec::new(),
+            skip_save_on_exit: false,
             pending_exit_at: None,
         };
         if let Some(p) = initial_pdf {
@@ -259,6 +274,10 @@ impl TraductorApp {
     }
 
     fn flush_cfg_if_due(&mut self) {
+        if self.skip_save_on_exit {
+            self.cfg_dirty_since = None;
+            return;
+        }
         if let Some(since) = self.cfg_dirty_since {
             if since.elapsed() >= Duration::from_millis(600) {
                 self.cfg.save();
@@ -303,6 +322,7 @@ impl TraductorApp {
         self.custom_cover_path = None;
         self.cover_texture = None;
         self.cover_texture_source = None;
+        self.cover_palette_preview = None;
         self.book_subtitle.clear();
 
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -355,11 +375,13 @@ impl TraductorApp {
             )
         })?;
         let thumb = dyn_img.thumbnail(240, 320).to_rgba8();
+        let swatches = extract_cover_swatches(&thumb);
         let size = [thumb.width() as usize, thumb.height() as usize];
         let color_image = ColorImage::from_rgba_unmultiplied(size, &thumb.into_raw());
         let tex = ctx.load_texture("cover_preview", color_image, egui::TextureOptions::LINEAR);
         self.cover_texture = Some(tex);
         self.cover_texture_source = Some(img_path.to_path_buf());
+        self.cover_palette_preview = Some(swatches);
         Ok(())
     }
 
@@ -480,7 +502,7 @@ impl TraductorApp {
             cover_mode: self.cfg.cover_mode,
             cover_page: self.cover_page.max(1),
             custom_cover_path: self.custom_cover_path.clone(),
-            show_ecg_line: self.cfg.show_ecg_line,
+            theme_cover_from_image: self.cfg.theme_cover_from_image,
             default_theme: self.cfg.default_theme.clone(),
             include_guidelines: self.cfg.include_guidelines && self.cfg.processing_mode.uses_ai(),
             custom_guidelines_path: self.custom_guidelines_path.clone(),
@@ -500,11 +522,12 @@ impl TraductorApp {
         });
     }
 
-    fn trigger_startup_update_check(&self, ctx: egui::Context) {
+    fn trigger_startup_update_check(&mut self, ctx: egui::Context) {
         let repo = self.cfg.github_repo.trim().to_string();
         if repo.is_empty() {
             return;
         }
+        self.checking_startup_update = true;
         let installed = self.installed_app.clone();
         let lang = self.lang();
         let tx = self.ui_tx.clone();
@@ -633,9 +656,12 @@ impl TraductorApp {
                     self.detection = report;
                 }
                 AsyncUiMsg::StartupUpdateAvailable(maybe_rel) => {
+                    self.checking_startup_update = false;
                     if let Some(rel) = maybe_rel {
                         self.latest_release = Some(rel.clone());
                         self.available_update = Some(rel);
+                        self.show_update_dialog = true;
+                        self.update_banner_dismissed = false;
                     }
                 }
                 AsyncUiMsg::UpdateFinished(res) => {
@@ -646,6 +672,7 @@ impl TraductorApp {
                             self.latest_release = Some(outcome.release);
                             if let Some(new_bin) = outcome.relaunch_path {
                                 self.available_update = None;
+                                self.show_update_dialog = false;
                                 self.cfg.save();
                                 match relaunch_appimage(&new_bin, lang) {
                                     Ok(()) => {
@@ -663,6 +690,7 @@ impl TraductorApp {
                                 }
                             } else {
                                 self.available_update = None;
+                                self.show_update_dialog = false;
                                 self.updater_status = Some((true, outcome.message));
                             }
                         }
@@ -1591,8 +1619,8 @@ impl TraductorApp {
                 ui.label(
                     RichText::new(t(
                         lang,
-                        "Convierte y traduce libros o PDFs a ediciones HTML autocontenidas con figuras, tablas, 12 temas editoriales y guías clínicas.",
-                        "Converts and translates books or PDFs into self-contained HTML editions with cropped figures, tables, 12 editorial themes, and clinical guidelines.",
+                        "Convierte y traduce cualquier libro o documento PDF en una edición HTML autocontenida con figuras, tablas, portada tematizada, 12 temas de publicaciones clásicas y memoria de lectura.",
+                        "Converts and translates any PDF book or document into a self-contained HTML edition with cropped figures, tables, cover-themed header, 12 classic publication themes, and reading memory.",
                     ))
                     .small()
                     .color(ui_kit::TEXT_SECONDARY),
@@ -1878,17 +1906,293 @@ impl TraductorApp {
         }
 
         if trigger_uninstall {
-            self.updating_app = true;
-            self.updater_status = None;
-            let tx = self.ui_tx.clone();
-            self.rt.spawn(async move {
-                let res = uninstall_installed_app(lang).await;
-                let _ = tx.send(AsyncUiMsg::AppImageActionDone(res));
-            });
+            self.residual_data_items = detect_residual_app_data();
+            self.uninstall_remove_residual = !self.residual_data_items.is_empty();
+            self.show_uninstall_dialog = true;
         }
 
         if trigger_update {
             self.start_auto_update();
+        }
+    }
+
+    fn render_update_available_window(&mut self, ctx: &egui::Context) {
+        if !self.show_update_dialog {
+            return;
+        }
+        let Some(rel) = self.available_update.clone() else {
+            self.show_update_dialog = false;
+            return;
+        };
+        let lang = self.lang();
+        let mut open = self.show_update_dialog;
+        let mut trigger_update = false;
+        let mut later_clicked = false;
+
+        let bounds = modal_window_bounds(
+            ctx.screen_rect(),
+            Vec2::new(430.0, 210.0),
+            Vec2::new(320.0, 160.0),
+        );
+
+        egui::Window::new(t(
+            lang,
+            "Actualización disponible",
+            "Update available",
+        ))
+        .id(egui::Id::new("startup_update_modal_v1"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .constrain_to(bounds.constrain_rect)
+        .default_pos(bounds.default_pos)
+        .default_size(bounds.default_size)
+        .max_size(bounds.max_size)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui_kit::status_dot(ui, ui_kit::ACCENT, true);
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        t(lang, "Nueva versión disponible:", "New version available:"),
+                        rel.tag
+                    ))
+                    .strong()
+                    .size(14.5)
+                    .color(ui_kit::TEXT_PRIMARY),
+                );
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}: v{APP_VERSION}  →  {} ({})",
+                    t(lang, "Versión actual", "Current version"),
+                    rel.tag,
+                    rel.asset_name
+                ))
+                .small()
+                .color(ui_kit::TEXT_SECONDARY),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(t(
+                    lang,
+                    "Se descargará la nueva versión, se actualizará el lanzador de GNOME, se eliminará la versión previa y la app se reiniciará automáticamente.",
+                    "The new version will be downloaded, the GNOME launcher updated, the previous version removed, and the app restarted automatically.",
+                ))
+                .small()
+                .color(ui_kit::TEXT_MUTED),
+            );
+
+            if self.updating_app {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(t(
+                            lang,
+                            "Descargando e instalando actualización...",
+                            "Downloading and installing update...",
+                        ))
+                        .small()
+                        .color(ui_kit::ACCENT),
+                    );
+                });
+            } else if let Some((false, err)) = &self.updater_status {
+                ui.add_space(8.0);
+                ui.horizontal_top(|ui| {
+                    ui_kit::icon_cross(ui, ui_kit::ERR);
+                    ui.add(
+                        egui::Label::new(RichText::new(err).small().color(ui_kit::ERR)).wrap(),
+                    );
+                });
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui_kit::primary_button(
+                    ui,
+                    !self.updating_app && !self.running,
+                    t(lang, "Actualizar ahora", "Update now"),
+                    Vec2::new(132.0, 28.0),
+                )
+                .clicked()
+                {
+                    trigger_update = true;
+                }
+                if !rel.html_url.is_empty()
+                    && ui_kit::ghost_button(
+                        ui,
+                        true,
+                        t(lang, "Ver notas", "Release notes"),
+                    )
+                    .clicked()
+                {
+                    let _ = open::that(&rel.html_url);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !self.updating_app
+                        && ui_kit::ghost_button(ui, true, t(lang, "Más tarde", "Later"))
+                            .clicked()
+                    {
+                        later_clicked = true;
+                    }
+                });
+            });
+        });
+
+        self.show_update_dialog = open && !later_clicked;
+        if trigger_update {
+            self.start_auto_update();
+        }
+    }
+
+    fn render_uninstall_confirm_window(&mut self, ctx: &egui::Context) {
+        if !self.show_uninstall_dialog {
+            return;
+        }
+        let lang = self.lang();
+        let mut open = self.show_uninstall_dialog;
+        let mut cancel_clicked = false;
+        let mut confirm_clicked = false;
+
+        let bounds = modal_window_bounds(
+            ctx.screen_rect(),
+            Vec2::new(460.0, 290.0),
+            Vec2::new(340.0, 200.0),
+        );
+
+        egui::Window::new(t(
+            lang,
+            "Confirmar desinstalación",
+            "Confirm uninstall",
+        ))
+        .id(egui::Id::new("uninstall_confirm_modal_v1"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .constrain_to(bounds.constrain_rect)
+        .vscroll(true)
+        .default_pos(bounds.default_pos)
+        .default_size(bounds.default_size)
+        .min_size(bounds.min_size)
+        .max_size(bounds.max_size)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(t(
+                    lang,
+                    "Se eliminarán la .AppImage de ~/AppImages, el acceso del menú de GNOME y el icono del sistema.",
+                    "The .AppImage in ~/AppImages, the GNOME menu launcher, and the system icon will be removed.",
+                ))
+                .small()
+                .color(ui_kit::TEXT_PRIMARY),
+            );
+
+            ui.add_space(10.0);
+
+            if !self.residual_data_items.is_empty() {
+                let total_bytes: u64 = self
+                    .residual_data_items
+                    .iter()
+                    .map(|it| it.size_bytes)
+                    .sum();
+                egui::Frame::NONE
+                    .fill(ui_kit::BG_INPUT)
+                    .stroke(Stroke::new(1.0, ui_kit::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.checkbox(
+                            &mut self.uninstall_remove_residual,
+                            RichText::new(format!(
+                                "{} ({})",
+                                t(
+                                    lang,
+                                    "Eliminar también datos residuales",
+                                    "Also delete residual app data"
+                                ),
+                                format_bytes_human(total_bytes)
+                            ))
+                            .strong()
+                            .small(),
+                        );
+                        ui.add_space(4.0);
+                        for item in &self.residual_data_items {
+                            let lbl = match lang {
+                                UiLanguage::Es => item.label_es,
+                                UiLanguage::En => item.label_en,
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "• {lbl} ({}): {}",
+                                    format_bytes_human(item.size_bytes),
+                                    item.path.display()
+                                ))
+                                .monospace()
+                                .size(10.5)
+                                .color(ui_kit::TEXT_SECONDARY),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t(
+                                lang,
+                                "Tus archivos PDF originales y los HTML guardados en tu biblioteca nunca se borran.",
+                                "Your original PDF files and saved HTML books are never touched.",
+                            ))
+                            .small()
+                            .color(ui_kit::TEXT_MUTED),
+                        );
+                    });
+            } else {
+                ui.label(
+                    RichText::new(t(
+                        lang,
+                        "No se detectaron archivos residuales adicionales.",
+                        "No additional residual data directories were found.",
+                    ))
+                    .small()
+                    .color(ui_kit::TEXT_MUTED),
+                );
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui_kit::danger_button(
+                    ui,
+                    !self.updating_app && !self.running,
+                    t(lang, "Desinstalar", "Uninstall"),
+                )
+                .clicked()
+                {
+                    confirm_clicked = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui_kit::ghost_button(ui, true, t(lang, "Cancelar", "Cancel")).clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+        });
+
+        self.show_uninstall_dialog = open && !cancel_clicked && !confirm_clicked;
+        if confirm_clicked {
+            let remove_residual = self.uninstall_remove_residual;
+            if remove_residual {
+                self.skip_save_on_exit = true;
+                self.cfg_dirty_since = None;
+            }
+            self.updating_app = true;
+            self.updater_status = None;
+            let tx = self.ui_tx.clone();
+            self.rt.spawn(async move {
+                let res = uninstall_installed_app(remove_residual, lang).await;
+                let _ = tx.send(AsyncUiMsg::AppImageActionDone(res));
+            });
         }
     }
 }
@@ -1896,7 +2200,9 @@ impl TraductorApp {
 impl eframe::App for TraductorApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_signal.cancel();
-        self.cfg.save();
+        if !self.skip_save_on_exit {
+            self.cfg.save();
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1913,6 +2219,7 @@ impl eframe::App for TraductorApp {
             || self.inspecting
             || self.testing_connection
             || self.detecting_ai
+            || self.checking_startup_update
             || self.updating_app
         {
             ctx.request_repaint_after(Duration::from_millis(80));
@@ -2083,7 +2390,42 @@ impl eframe::App for TraductorApp {
                             });
 
                         ui.add_space(4.0);
-                        if ui_kit::ghost_button(ui, true, t(lang, "Acerca de", "About"))
+                        let about_highlighted =
+                            self.show_about_window || self.available_update.is_some();
+                        let about_fill = if about_highlighted {
+                            ui_kit::ACCENT_SOFT
+                        } else {
+                            ui_kit::BG_SURFACE_ALT
+                        };
+                        let about_stroke = if about_highlighted {
+                            Stroke::new(1.0, ui_kit::ACCENT)
+                        } else {
+                            Stroke::new(1.0, ui_kit::BORDER_STRONG)
+                        };
+                        let about_txt_col = if about_highlighted {
+                            Color32::WHITE
+                        } else {
+                            ui_kit::TEXT_PRIMARY
+                        };
+                        let about_lbl = if self.available_update.is_some() {
+                            format!("{} •", t(lang, "Acerca de", "About"))
+                        } else {
+                            t(lang, "Acerca de", "About").to_string()
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(about_lbl)
+                                        .small()
+                                        .strong()
+                                        .color(about_txt_col),
+                                )
+                                .fill(about_fill)
+                                .stroke(about_stroke)
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(78.0, 24.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(t(
                                 lang,
                                 "Autor, instalación con appimage-setup y actualizaciones desde GitHub",
@@ -2706,17 +3048,56 @@ impl eframe::App for TraductorApp {
                                             ui.add_space(4.0);
                                         }
 
-                                        if ui
-                                            .add_enabled(
-                                                !self.running,
-                                                egui::Checkbox::new(
-                                                    &mut self.cfg.show_ecg_line,
-                                                    t(lang, "Trazado ECG", "ECG accent line"),
-                                                ),
-                                            )
-                                            .changed()
-                                        {
-                                            self.mark_cfg_dirty();
+                                        if self.cfg.cover_mode == CoverMode::PdfImage {
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.running,
+                                                        egui::Checkbox::new(
+                                                            &mut self.cfg.theme_cover_from_image,
+                                                            t(
+                                                                lang,
+                                                                "Tematizar portada",
+                                                                "Theme cover from image",
+                                                            ),
+                                                        ),
+                                                    )
+                                                    .on_hover_text(t(
+                                                        lang,
+                                                        "Adapta el fondo y acentos de la portada HTML a los colores de la tapa del libro",
+                                                        "Adapts the HTML cover header gradient and accents to the book cover colors",
+                                                    ))
+                                                    .changed()
+                                                {
+                                                    self.mark_cfg_dirty();
+                                                }
+                                                if self.cfg.theme_cover_from_image {
+                                                    if let Some(swatches) =
+                                                        self.cover_palette_preview
+                                                    {
+                                                        ui.add_space(2.0);
+                                                        for col in swatches {
+                                                            let (rect, _) = ui.allocate_exact_size(
+                                                                Vec2::splat(11.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui.painter().circle_filled(
+                                                                rect.center(),
+                                                                4.8,
+                                                                col,
+                                                            );
+                                                            ui.painter().circle_stroke(
+                                                                rect.center(),
+                                                                4.8,
+                                                                Stroke::new(
+                                                                    0.8,
+                                                                    Color32::from_white_alpha(85),
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            });
                                         }
                                     });
 
@@ -3522,15 +3903,15 @@ impl eframe::App for TraductorApp {
                                             &mut self.cfg.include_guidelines,
                                             t(
                                                 lang,
-                                                "Actualizar guías clínicas vigentes",
-                                                "Include current clinical guidelines",
+                                                "Guías clínicas vigentes (medicina)",
+                                                "Latest clinical guidelines (medical)",
                                             ),
                                         ),
                                     )
                                     .on_hover_text(t(
                                         lang,
-                                        "Añade sección de recomendaciones ESC / AHA / ACC / EHRA al final de cada capítulo",
-                                        "Adds an ESC / AHA / ACC / EHRA guideline update section at the end of each chapter",
+                                        "Opcional para libros médicos: busca siempre las últimas guías vigentes (ESC, AHA/ACC, WHO, NICE...) y habilita el glosario de siglas médicas",
+                                        "Optional for medical books: always fetches the latest published guidelines (ESC, AHA/ACC, WHO, NICE...) and enables the medical abbreviation glossary",
                                     ))
                                     .changed()
                                 {
@@ -3763,6 +4144,8 @@ impl eframe::App for TraductorApp {
 
         self.render_progress_window(ctx);
         self.render_about_window(ctx);
+        self.render_update_available_window(ctx);
+        self.render_uninstall_confirm_window(ctx);
     }
 }
 
@@ -3814,6 +4197,135 @@ fn modal_window_bounds(screen: egui::Rect, preferred: Vec2, min_preferred: Vec2)
     }
 }
 
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - rf).abs() < 1e-5 {
+        (gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }
+    } else if (max - gf).abs() < 1e-5 {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    };
+    h /= 6.0;
+    (h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_color32(h: f32, s: f32, l: f32) -> Color32 {
+    let h = h.rem_euclid(1.0);
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    if s < 1e-5 {
+        let v = (l * 255.0).round() as u8;
+        return Color32::from_rgb(v, v, v);
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let hue_to_rgb = |mut t: f32| -> f32 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    Color32::from_rgb(
+        (hue_to_rgb(h + 1.0 / 3.0) * 255.0).round() as u8,
+        (hue_to_rgb(h) * 255.0).round() as u8,
+        (hue_to_rgb(h - 1.0 / 3.0) * 255.0).round() as u8,
+    )
+}
+
+/// Extracts 3 harmonious preview swatches (deep background, mid gradient, light accent)
+/// from the loaded book cover thumbnail, mirroring `ensamblar_indice.py`.
+fn extract_cover_swatches(img: &image::RgbaImage) -> [Color32; 3] {
+    // 18 hue buckets (20 deg each) weighted by saturation so book ink dominates over paper margins
+    let mut bucket_w = [0.0_f32; 18];
+    let mut bucket_h_sum = [0.0_f32; 18];
+    let mut bucket_s_sum = [0.0_f32; 18];
+    let mut chromatic_total = 0.0_f32;
+
+    let step = ((img.width() * img.height()) / 1800).max(1) as usize;
+    for (idx, px) in img.pixels().enumerate() {
+        if idx % step != 0 || px[3] < 128 {
+            continue;
+        }
+        let (h, s, l) = rgb_to_hsl(px[0], px[1], px[2]);
+        if s < 0.14 || l > 0.90 || l < 0.08 {
+            continue;
+        }
+        let b = ((h * 18.0).floor() as usize).min(17);
+        let w = 0.55 + s * 1.45;
+        bucket_w[b] += w;
+        bucket_h_sum[b] += h * w;
+        bucket_s_sum[b] += s * w;
+        chromatic_total += w;
+    }
+
+    if chromatic_total < 1.0 {
+        return [
+            Color32::from_rgb(0x14, 0x16, 0x1a),
+            Color32::from_rgb(0x35, 0x3b, 0x45),
+            Color32::from_rgb(0xe8, 0xcf, 0x8a),
+        ];
+    }
+
+    let mut order: Vec<usize> = (0..18).filter(|&i| bucket_w[i] > 0.0).collect();
+    order.sort_by(|&a, &b| bucket_w[b].total_cmp(&bucket_w[a]));
+
+    let b1 = order[0];
+    let h1 = bucket_h_sum[b1] / bucket_w[b1];
+    let s1 = (bucket_s_sum[b1] / bucket_w[b1]).clamp(0.24, 0.95);
+
+    let mut h2 = (h1 + 0.04) % 1.0;
+    let mut s2 = (s1 * 0.85).clamp(0.28, 0.68);
+    let mut found_second = false;
+    for &b in order.iter().skip(1) {
+        let hc = bucket_h_sum[b] / bucket_w[b];
+        let dh = (hc - h1).abs().min(1.0 - (hc - h1).abs());
+        if dh >= 0.06 {
+            h2 = hc;
+            s2 = (bucket_s_sum[b] / bucket_w[b] * 0.85).clamp(0.25, 0.72);
+            found_second = true;
+            break;
+        }
+    }
+
+    let sat_bg = (s1 * 0.78).clamp(0.24, 0.62);
+    let accent_h = if found_second { h2 } else { (h1 + 0.09) % 1.0 };
+    [
+        hsl_to_color32(h1, sat_bg * 0.90, 0.14),
+        hsl_to_color32(h2, (s2 * 0.85).min(0.64), 0.26),
+        hsl_to_color32(accent_h, s1.clamp(0.45, 0.88), 0.78),
+    ]
+}
+
 fn load_window_icon() -> Option<std::sync::Arc<egui::IconData>> {
     let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
@@ -3829,6 +4341,38 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("Traductor PDF a HTML v{APP_VERSION}");
         std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--check-update") {
+        let cfg = AppConfig::load();
+        let baseline = args
+            .windows(2)
+            .find(|w| w[0] == "--baseline")
+            .map(|w| w[1].clone())
+            .unwrap_or_else(|| APP_VERSION.to_string());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        let res = rt.block_on(check_github_release(
+            &cfg.github_repo,
+            &baseline,
+            cfg.ui_language,
+        ));
+        match res {
+            Ok(rel) => {
+                println!("repo={}", cfg.github_repo);
+                println!("baseline={baseline}");
+                println!("latest_tag={}", rel.tag);
+                println!("asset={}", rel.asset_name);
+                println!("is_newer={}", rel.is_newer);
+                println!("download_url={}", rel.download_url);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("update_check_error={e}");
+                std::process::exit(1);
+            }
+        }
     }
     if args.iter().any(|a| a == "--check-env") {
         println!("version={APP_VERSION}");
@@ -4007,5 +4551,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cover_swatches_handle_color_and_grayscale_covers() {
+        // Blue book cover -> dark blue gradient + bright accent
+        let blue = image::RgbaImage::from_pixel(32, 32, image::Rgba([20, 75, 160, 255]));
+        let sw = extract_cover_swatches(&blue);
+        assert!(sw[0].b() > sw[0].r(), "Deep swatch should stay blue-toned");
+        assert!(sw[2].r() > 140 || sw[2].g() > 140 || sw[2].b() > 140, "Accent must be bright");
+
+        // Grayscale cover -> charcoal + warm champagne fallback
+        let gray = image::RgbaImage::from_pixel(32, 32, image::Rgba([220, 220, 220, 255]));
+        let sw_g = extract_cover_swatches(&gray);
+        assert_eq!(sw_g[0], Color32::from_rgb(0x14, 0x16, 0x1a));
+        assert_eq!(sw_g[2], Color32::from_rgb(0xe8, 0xcf, 0x8a));
+    }
+
+    #[test]
+    fn legacy_config_with_show_ecg_line_deserializes_cleanly() {
+        let old_json = r#"{"show_ecg_line": true, "include_guidelines": true, "default_theme": "esc"}"#;
+        let cfg: AppConfig = serde_json::from_str(old_json).unwrap();
+        assert!(cfg.theme_cover_from_image);
+        assert!(cfg.include_guidelines);
+        assert_eq!(cfg.default_theme, "esc");
     }
 }

@@ -788,32 +788,32 @@ pub fn strip_markdown_fences(raw: &str) -> String {
     trimmed.to_string()
 }
 
-pub const SYSTEM_PROMPT_TRANSLATE: &str = r#"Eres un traductor médico-académico de máximo nivel (español científico internacional).
+pub const SYSTEM_PROMPT_TRANSLATE: &str = r#"Eres un traductor editorial y académico de máximo nivel (español internacional claro y riguroso).
 Tu salida debe ser ÚNICAMENTE HTML5 limpio y válido, sin bloques de código Markdown (no uses ```html), sin comentarios explicativos fuera del HTML.
 Reglas irrenunciables:
-1. Traduce el 100 % del texto fuente con absoluta fidelidad científica. NUNCA resumas, condenses ni omitas párrafos, frases, cifras, fórmulas ni superíndices de citas bibliográficas.
-2. Conserva la terminología médica precisa en español (manteniendo siglas estándar reconocidas y acrónimos internacionales entre paréntesis la primera vez cuando aporte claridad).
-3. Resalta conceptos diagnósticos, terapéuticos o fisiopatológicos críticos de forma inline con <mark class="indispensable" data-indispensable="true">...</mark>.
+1. Traduce el 100 % del texto fuente con absoluta fidelidad al autor y a la disciplina del libro. NUNCA resumas, condenses ni omitas párrafos, frases, cifras, fórmulas ni superíndices de citas bibliográficas.
+2. Conserva la terminología técnica, científica, humanística o literaria precisa en español (manteniendo siglas o acrónimos internacionales estándar entre paréntesis la primera vez cuando aporte claridad).
+3. Resalta conceptos clave o de alto rendimiento de forma inline con <mark class="indispensable" data-indispensable="true">...</mark>.
 4. Convierte CADA marcador [[FIGURA: ETIQUETA | RUTA_REL | WxH]] y su pie de foto en:
    <figure class="fig-medica" id="fig-id-unico"><img src="RUTA_REL" alt="Descripción breve" loading="lazy" decoding="async"><figcaption><strong>ETIQUETA.</strong> Traducción fiel del pie de figura...</figcaption></figure>
    Respetando EXACTAMENTE la ruta RUTA_REL.
 5. Convierte CADA tabla (marcada con [[TABLA: X.Y]] o bloques tabulares) en:
    <div class="table-wrap"><table class="tabla-medica" id="tabla-X-Y"><caption><strong>Tabla X.Y.</strong> Título traducido</caption><thead>...</thead><tbody>...</tbody></table></div>
 6. Elimina TODOS los marcadores internos [[PAGINA_PDF: N]], [[RANGO_PDF: ...]], [[FIGURA: ...]] y [[TABLA: ...]] del HTML final.
-7. NO inventes recomendaciones clínicas, clases ni niveles de evidencia. En la sección .actualizacion-guias usa exclusivamente datos verificados del documento de guías proporcionado."#;
+7. Si se proporciona un bloque de guías clínicas, NO inventes recomendaciones, clases ni niveles de evidencia; usa exclusivamente datos verificados del documento de guías proporcionado."#;
 
-pub const SYSTEM_PROMPT_FORMAT_ONLY: &str = r#"You are a senior academic HTML5 typesetter.
+pub const SYSTEM_PROMPT_FORMAT_ONLY: &str = r#"You are a senior editorial and academic HTML5 typesetter.
 Output ONLY clean, valid HTML5 — no Markdown code fences (never ```html) and no commentary outside the HTML.
 Strict rules:
 1. DO NOT TRANSLATE. Keep 100% of the source text in its exact original language, preserving every paragraph, sentence, number, formula, and citation superscript verbatim. Never summarize or omit content.
-2. Highlight critical diagnostic, therapeutic, or core concepts inline with <mark class="indispensable" data-indispensable="true">...</mark>.
+2. Highlight core or high-yield concepts inline with <mark class="indispensable" data-indispensable="true">...</mark>.
 3. Convert EVERY [[FIGURA: LABEL | REL_PATH | WxH]] marker and its caption into:
    <figure class="fig-medica" id="fig-unique-id"><img src="REL_PATH" alt="Short description" loading="lazy" decoding="async"><figcaption><strong>LABEL.</strong> Original caption verbatim...</figcaption></figure>
    Preserving REL_PATH verbatim.
 4. Convert EVERY table (marked with [[TABLA: X.Y]] or tabular blocks) into:
    <div class="table-wrap"><table class="tabla-medica" id="tabla-X-Y"><caption><strong>Table X.Y.</strong> Original caption</caption><thead>...</thead><tbody>...</tbody></table></div>
 5. Remove ALL internal markers [[PAGINA_PDF: N]], [[RANGO_PDF: ...]], [[FIGURA: ...]], and [[TABLA: ...]] from the final HTML.
-6. NEVER invent clinical guideline recommendations, classes, or levels of evidence. In .actualizacion-guias use strictly verified facts from the provided guidelines reference."#;
+6. If a guidelines reference block is provided, NEVER invent recommendations, classes, or levels of evidence; use strictly verified facts from the provided reference."#;
 
 pub fn build_guidelines_prompt(book_title: &str, chapter_titles: &[String]) -> String {
     let toc_preview = chapter_titles
@@ -824,13 +824,14 @@ pub fn build_guidelines_prompt(book_title: &str, chapter_titles: &[String]) -> S
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "Redacta directamente en Markdown (NO crees archivos ni ejecutes comandos) una guía concisa de referencia con las guías de práctica clínica vigentes (ESC, AHA/ACC, EHRA, HRS, WHO, NICE, IDSA, NCCN u organismos internacionales pertinentes a la especialidad del libro) aplicables al tratado:\n\n\
+        "Redacta directamente en Markdown (NO crees archivos ni ejecutes comandos) una guía concisa con las ÚLTIMAS guías de práctica clínica vigentes publicadas hasta la fecha actual (priorizando las ediciones y actualizaciones más recientes de ESC, AHA/ACC, EHRA, HRS, WHO, NICE, IDSA, NCCN u organismos internacionales pertinentes a la especialidad del libro) aplicables a:\n\n\
          Título: {book_title}\n\n\
          Capítulos detectados:\n{toc_preview}\n\n\
          Reglas estrictas:\n\
-         - Organiza por área temática con el nombre exacto de la guía, sociedad y año de publicación.\n\
+         - Prioriza siempre la edición más reciente vigente de cada guía (reemplazando ediciones anteriores superadas).\n\
+         - Organiza por área temática indicando nombre exacto de la guía, sociedad y año de publicación.\n\
          - Incluye solo recomendaciones, clases (I, IIa, IIb, III) y niveles de evidencia (A, B, C) reales y verificables. Si no tienes certeza exacta de una clase o nivel, omítelo o indícalo como recomendación general sin inventar.\n\
-         - Si el libro no corresponde a medicina clínica con guías (p. ej. ciencia básica pura), indícalo brevemente.\n\
+         - Si el libro no corresponde a medicina clínica con guías (p. ej. ciencia básica pura o disciplina no médica), indícalo brevemente.\n\
          - Devuelve ÚNICAMENTE el texto Markdown en tu respuesta."
     )
 }
@@ -866,9 +867,7 @@ pub fn build_translation_prompt(
                     "Antes de </article>, incluye <section class=\"actualizacion-guias\" id=\"cap-{cap_pad}-guias\"><h2>Actualización según guías clínicas vigentes</h2>...usando badges <span class=\"badge-clase clase-I\">Clase I</span> y <span class=\"badge-ne\">NE A</span> SOLO cuando estén confirmados en el documento de guías; si es un capítulo de ciencia básica sin guías aplicables, añade una nota breve con class=\"actualizacion-guias guias-nota-basica\".</section>"
                 )
             } else {
-                format!(
-                    "Antes de </article>, incluye una breve nota editorial <section class=\"actualizacion-guias guias-nota-basica\" id=\"cap-{cap_pad}-guias\"><h2>Nota editorial</h2><p>Traducción íntegra del texto original sin bloque externo de guías clínicas.</p></section>"
-                )
+                "NO añadas ningún bloque <section class=\"actualizacion-guias\"> ni notas de guías clínicas.".to_string()
             }
         )
     } else if part_idx == 1 {
@@ -893,9 +892,7 @@ pub fn build_translation_prompt(
                     "Al final del fragmento, añade <section class=\"actualizacion-guias\" id=\"cap-{cap_pad}-guias\"><h2>Actualización según guías clínicas vigentes</h2>...usando únicamente datos verificados del documento de guías proporcionado.</section>"
                 )
             } else {
-                format!(
-                    "Al final del fragmento, añade <section class=\"actualizacion-guias guias-nota-basica\" id=\"cap-{cap_pad}-guias\"><h2>Nota editorial</h2><p>Traducción íntegra del texto original sin bloque externo de guías clínicas.</p></section>"
-                )
+                "NO añadas ningún bloque <section class=\"actualizacion-guias\"> ni notas de guías clínicas.".to_string()
             }
         )
     };

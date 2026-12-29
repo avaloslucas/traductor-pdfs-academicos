@@ -30,6 +30,123 @@ pub struct UpdateOutcome {
     pub relaunch_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResidualDataItem {
+    pub label_es: &'static str,
+    pub label_en: &'static str,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    if path.is_file() {
+        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_symlink() {
+                continue;
+            }
+            if p.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            } else if let Ok(m) = e.metadata() {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Detects residual application directories (config, cache, previous jobs, updater temp files).
+/// Never touches developer build caches or user-saved HTML/PDF files.
+pub fn detect_residual_app_data() -> Vec<ResidualDataItem> {
+    let mut items = Vec::new();
+    let mut seen = Vec::<PathBuf>::new();
+    let mut push_if_exists = |label_es: &'static str, label_en: &'static str, p: PathBuf| {
+        if !p.exists() {
+            return;
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.contains(&canon) {
+            return;
+        }
+        seen.push(canon);
+        let size_bytes = dir_size_bytes(&p);
+        items.push(ResidualDataItem {
+            label_es,
+            label_en,
+            path: p,
+            size_bytes,
+        });
+    };
+
+    if let Some(proj) = directories::ProjectDirs::from("org", "TraductorPDFaHTML", "TraductorPDFaHTML")
+    {
+        push_if_exists(
+            "Configuración y preferencias",
+            "Configuration & preferences",
+            proj.config_dir().to_path_buf(),
+        );
+        push_if_exists(
+            "Caché y trabajos previos",
+            "Cache & previous jobs",
+            proj.cache_dir().to_path_buf(),
+        );
+        push_if_exists(
+            "Datos locales de la app",
+            "Local app data",
+            proj.data_local_dir().to_path_buf(),
+        );
+    }
+
+    let tmp = std::env::temp_dir();
+    push_if_exists(
+        "Temporales de actualización",
+        "Updater temporary files",
+        tmp.join("traductor-pdf-a-html-update"),
+    );
+    push_if_exists(
+        "Script temporal de instalación",
+        "Temporary installer runner",
+        tmp.join("traductor-pdf-a-html-setup-runner"),
+    );
+
+    items
+}
+
+fn remove_residual_app_data_dirs() -> usize {
+    let mut removed = 0usize;
+    for item in detect_residual_app_data() {
+        let ok = if item.path.is_dir() {
+            std::fs::remove_dir_all(&item.path).is_ok()
+        } else {
+            std::fs::remove_file(&item.path).is_ok()
+        };
+        if ok {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn appimage_install_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("APPIMAGE_DIR") {
         let p = PathBuf::from(dir);
@@ -673,10 +790,16 @@ pub async fn install_appimage_file(
     ))
 }
 
-pub async fn uninstall_installed_app(lang: UiLanguage) -> Result<String, String> {
+pub async fn uninstall_installed_app(
+    remove_residual_data: bool,
+    lang: UiLanguage,
+) -> Result<String, String> {
     let exec_bin = prepare_setup_runner(lang)?;
     let mut cmd = clean_command(&exec_bin);
     cmd.arg("--uninstall").arg("Traductor PDF a HTML");
+    if remove_residual_data {
+        cmd.arg("--purge");
+    }
     let out = cmd.output().await.map_err(|e| {
         format!(
             "{}: {e}",
@@ -697,12 +820,87 @@ pub async fn uninstall_installed_app(lang: UiLanguage) -> Result<String, String>
         ));
     }
 
-    Ok(t(
-        lang,
-        "Aplicación desinstalada del menú y de ~/AppImages.",
-        "Application uninstalled from the system menu and ~/AppImages.",
-    )
-    .to_string())
+    if remove_residual_data {
+        let _ = remove_residual_app_data_dirs();
+        Ok(t(
+            lang,
+            "Aplicación y datos residuales eliminados correctamente.",
+            "Application and residual data removed successfully.",
+        )
+        .to_string())
+    } else {
+        Ok(t(
+            lang,
+            "Aplicación desinstalada del menú y de ~/AppImages (se conservaron configuración y caché).",
+            "Application uninstalled from the system menu and ~/AppImages (config and cache preserved).",
+        )
+        .to_string())
+    }
+}
+
+/// Zero-rate-limit fallback when `api.github.com` returns 403/429: resolves
+/// `https://github.com/{slug}/releases/latest` redirect to get the latest tag
+/// and extracts the `.AppImage` asset link from GitHub's expanded_assets HTML.
+async fn check_github_release_web_fallback(
+    http: &Client,
+    slug: &str,
+    baseline_version: &str,
+    ua: &str,
+    lang: UiLanguage,
+) -> Option<ReleaseInfo> {
+    let web_url = format!("https://github.com/{slug}/releases/latest");
+    let resp = http.get(&web_url).header("User-Agent", ua).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let final_url = resp.url().as_str().to_string();
+    let tag = final_url.rsplit("/releases/tag/").next()?.trim().to_string();
+    if tag.is_empty() || tag.contains('/') || tag.starts_with("http") {
+        return None;
+    }
+
+    let assets_url = format!("https://github.com/{slug}/releases/expanded_assets/{tag}");
+    let assets_html = http
+        .get(&assets_url)
+        .header("User-Agent", ua)
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+
+    let href_re = regex::Regex::new(r#"href="(/[^"]+/releases/download/[^"]+)""#).ok()?;
+    let mut app_href: Option<String> = None;
+    let mut sha_hrefs: Vec<String> = Vec::new();
+    for cap in href_re.captures_iter(&assets_html) {
+        let href = &cap[1];
+        let lower = href.to_lowercase();
+        if lower.ends_with(".appimage") {
+            if app_href.is_none() || lower.contains("x86_64") {
+                app_href = Some(href.to_string());
+            }
+        } else if lower.ends_with(".appimage.sha256") {
+            sha_hrefs.push(href.to_string());
+        }
+    }
+
+    let app_rel = app_href?;
+    let asset_name = app_rel.rsplit('/').next().unwrap_or("app.AppImage").to_string();
+    let sha_suffix = format!("{asset_name}.sha256");
+    let sha256_url = sha_hrefs
+        .into_iter()
+        .find(|h| h.ends_with(&sha_suffix))
+        .map(|h| format!("https://github.com{h}"));
+    let _ = lang;
+    Some(ReleaseInfo {
+        is_newer: is_newer_version(&tag, baseline_version),
+        tag,
+        asset_name,
+        download_url: format!("https://github.com{app_rel}"),
+        sha256_url,
+        html_url: final_url,
+    })
 }
 
 pub async fn check_github_release(
@@ -817,6 +1015,14 @@ pub async fn check_github_release(
                 "was not found on GitHub (missing or private). Check the name or publish the repo."
             )
         ));
+    }
+
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        if let Some(info) =
+            check_github_release_web_fallback(&http, &slug, baseline_version, &ua, lang).await
+        {
+            return Ok(info);
+        }
     }
 
     Err(format!(
@@ -1129,14 +1335,28 @@ pub async fn check_and_update_from_github(
         }
     }
 
-    let message = format!(
-        "{} (v{baseline}).",
-        t(
-            lang,
-            "Ya tienes la última versión",
-            "You already have the latest version"
+    let remote_tag = rel.tag.trim();
+    let baseline_clean = baseline.trim().trim_start_matches(['v', 'V']);
+    let remote_clean = remote_tag.trim_start_matches(['v', 'V']);
+    let message = if baseline_clean == remote_clean {
+        format!(
+            "{} (v{baseline_clean}).",
+            t(
+                lang,
+                "Ya tienes la última versión",
+                "You already have the latest version"
+            )
         )
-    );
+    } else {
+        format!(
+            "{} (local v{baseline_clean} · GitHub {remote_tag}).",
+            t(
+                lang,
+                "Ya tienes la última versión",
+                "You already have the latest version"
+            )
+        )
+    };
     Ok(UpdateOutcome {
         release: rel,
         message,
@@ -1188,6 +1408,13 @@ mod tests {
         assert!(!is_valid_elf_bytes(b"<!DOCTYPE html>"));
         assert!(!is_valid_elf_bytes(b""));
         assert!(relaunch_appimage(Path::new("/nonexistent/missing.AppImage"), UiLanguage::Es).is_err());
+    }
+
+    #[test]
+    fn test_format_bytes_human() {
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(2048), "2 KB");
+        assert_eq!(format_bytes_human(5 * 1024 * 1024), "5.0 MB");
     }
 
     #[test]
